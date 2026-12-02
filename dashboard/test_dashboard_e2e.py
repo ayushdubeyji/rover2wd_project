@@ -1,0 +1,443 @@
+import asyncio
+import json
+import math
+import os
+from pathlib import Path
+import socket
+import subprocess
+import sys
+import time
+import unittest
+import urllib.request
+
+from PIL import Image
+import websockets
+
+DASHBOARD_DIR = Path(__file__).resolve().parent
+PROJECT_ROOT = DASHBOARD_DIR.parent
+SCRIPTS_DIR = PROJECT_ROOT / "scripts"
+ASSETS_DIR = DASHBOARD_DIR / "assets"
+
+
+def find_free_tcp_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return int(s.getsockname()[1])
+
+
+async def recv_until(ws, predicate, timeout_s: float = 4.0) -> dict:
+    deadline = time.monotonic() + timeout_s
+    last_msg = {}
+    while time.monotonic() < deadline:
+        rem = max(0.05, deadline - time.monotonic())
+        raw = await asyncio.wait_for(ws.recv(), timeout=rem)
+        msg = json.loads(raw)
+        last_msg = msg
+        if predicate(msg):
+            return msg
+    raise AssertionError(f"Timed out waiting for WS predicate; last message={last_msg}")
+
+
+class TestDashboardEndToEnd(unittest.TestCase):
+    proc: subprocess.Popen | None = None
+    http_port: int = 0
+    base_url: str = ""
+    ws_url: str = ""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.http_port = find_free_tcp_port()
+        cls.base_url = f"http://127.0.0.1:{cls.http_port}"
+        cls.ws_url = f"ws://127.0.0.1:{cls.http_port}/ws"
+
+        cmd = [
+            sys.executable,
+            str(DASHBOARD_DIR / "server.py"),
+            "--host",
+            "127.0.0.1",
+            "--port",
+            str(cls.http_port),
+            "--sim",
+            "--standalone",
+            "--cmd-port",
+            "0",
+            "--telem-port",
+            "0",
+        ]
+        cls.proc = subprocess.Popen(
+            cmd,
+            cwd=str(PROJECT_ROOT),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+        )
+
+        ready = False
+        for _ in range(60):
+            if cls.proc.poll() is not None:
+                out = cls.proc.stdout.read() if cls.proc.stdout else ""
+                raise RuntimeError(f"server.py exited early ({cls.proc.returncode}):\n{out}")
+            try:
+                with urllib.request.urlopen(f"{cls.base_url}/api/health", timeout=0.5) as resp:
+                    data = json.loads(resp.read().decode("utf-8"))
+                    if resp.status == 200 and data.get("connected"):
+                        ready = True
+                        break
+            except Exception:
+                pass
+            time.sleep(0.1)
+
+        if not ready:
+            cls.tearDownClass()
+            raise RuntimeError("Timed out waiting for simulated server health & UDP link")
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        if cls.proc is not None:
+            if cls.proc.poll() is None:
+                cls.proc.terminate()
+                try:
+                    cls.proc.wait(timeout=4.0)
+                except subprocess.TimeoutExpired:
+                    cls.proc.kill()
+                    cls.proc.wait(timeout=2.0)
+            if cls.proc.stdout is not None:
+                cls.proc.stdout.close()
+            cls.proc = None
+
+    def test_01_http_static_and_ota_endpoints(self) -> None:
+        with urllib.request.urlopen(f"{self.base_url}/", timeout=2.0) as resp:
+            html = resp.read().decode("utf-8")
+            self.assertEqual(resp.status, 200)
+            self.assertIn("mapCanvas", html)
+            self.assertIn("tofHeatmapGrid", html)
+            self.assertIn("estopBtn", html)
+            for elem_id in (
+                "pwmPreset85Btn",
+                "pwmPreset95Btn",
+                "pwmWarnBadge",
+                "estopDistSlider",
+                "wheelTrackInput",
+                "encSlotsInput",
+                "invertLeftToggle",
+                "invertRightToggle",
+                "i2c1MhzToggle",
+                "singleEncToggle",
+                "clearMapBtn",
+                "clearFrontUsVal",
+                "clearRearVal",
+                "serialPortSelect",
+            ):
+                self.assertIn(elem_id, html)
+
+        with urllib.request.urlopen(f"{self.base_url}/api/serial_ports", timeout=2.0) as resp:
+            sp = json.loads(resp.read().decode("utf-8"))
+            self.assertEqual(resp.status, 200)
+            self.assertTrue(sp["ok"])
+            self.assertIsInstance(sp["ports"], list)
+
+        with urllib.request.urlopen(f"{self.base_url}/static/app.js", timeout=2.0) as resp:
+            js = resp.read().decode("utf-8")
+            self.assertEqual(resp.status, 200)
+            self.assertIn(".blur()", js)
+            self.assertIn("scan_360", js)
+            self.assertIn("return_home", js)
+            self.assertIn("clear_map", js)
+
+        ota_req = urllib.request.Request(
+            f"{self.base_url}/api/ota?target=127.0.0.1",
+            data=b"\xE9\x04\x02\x20FAKE_ESP32_BIN_IMAGE",
+            headers={"Content-Type": "application/octet-stream", "X-Filename": "rover2wd.bin"},
+            method="POST",
+        )
+        with urllib.request.urlopen(ota_req, timeout=2.0) as resp:
+            ota_res = json.loads(resp.read().decode("utf-8"))
+            self.assertTrue(ota_res["ok"])
+            self.assertTrue(ota_res["simulated"])
+
+    def test_02_websocket_map_pose_modes_scan_estop_home_and_tuning(self) -> None:
+        async def scenario() -> None:
+            async with websockets.connect(self.ws_url) as ws:
+                init_telem = await recv_until(ws, lambda m: m.get("type") == "telemetry" and m.get("connected"))
+                self.assertEqual(init_telem["tof_grid_dim"], 8)
+                self.assertEqual(len(init_telem["tof_mm"]), 64)
+                self.assertEqual(init_telem["wifi_channel"], 6)
+                self.assertTrue(init_telem["espnow_ready"])
+                self.assertEqual(init_telem["tuning"]["max_pwm_pct"], 85)
+                self.assertTrue(init_telem["tuning"]["invert_left"])
+                self.assertFalse(init_telem["tuning"]["use_magnetometer"])
+                self.assertNotEqual(init_telem["aux_sensors"]["sensor_mask"] & 0x01, 0)
+                self.assertNotEqual(init_telem["aux_sensors"]["sensor_mask"] & 0x04, 0)
+
+                init_map = await recv_until(ws, lambda m: m.get("type") == "map")
+                self.assertEqual(init_map["width"], 200)
+                self.assertEqual(init_map["height"], 200)
+                self.assertAlmostEqual(init_map["resolution"], 0.04)
+                self.assertEqual(len(init_map["data"]), 40000)
+
+                x0 = init_telem["pose"]["x"]
+                y0 = init_telem["pose"]["y"]
+
+                await ws.send(json.dumps({"cmd": "set_mode", "mode": 1}))
+                ack_mode = await recv_until(ws, lambda m: m.get("type") == "ack" and m.get("cmd") == "set_mode")
+                self.assertTrue(ack_mode["ok"])
+
+                moved_telem = await recv_until(
+                    ws,
+                    lambda m: (
+                        m.get("type") == "telemetry"
+                        and m.get("mode") == 1
+                        and math.hypot(m["pose"]["x"] - x0, m["pose"]["y"] - y0) > 0.06
+                    ),
+                    timeout_s=4.5,
+                )
+                self.assertGreater(moved_telem["encoders"]["left_ticks"] + moved_telem["encoders"]["right_ticks"], 0)
+
+                yaw_before_spin = moved_telem["pose"]["yaw"]
+                await ws.send(json.dumps({"cmd": "scan_360"}))
+                spin_telem = await recv_until(
+                    ws,
+                    lambda m: (
+                        m.get("type") == "telemetry"
+                        and m["status"]["spin_360_active"]
+                        and abs(m["pose"]["yaw"] - yaw_before_spin) > 0.18
+                    ),
+                    timeout_s=4.0,
+                )
+                self.assertTrue(spin_telem["status"]["spin_360_active"])
+
+                updated_map = await recv_until(
+                    ws,
+                    lambda m: m.get("type") == "map" and (m["stats"]["free"] + m["stats"]["occupied"]) > 20,
+                    timeout_s=3.5,
+                )
+                self.assertGreater(updated_map["stats"]["free"], 10)
+
+                await ws.send(json.dumps({"cmd": "estop"}))
+                estop_telem = await recv_until(
+                    ws,
+                    lambda m: m.get("type") == "telemetry" and m["status"]["estop_active"] and m["mode"] == 255,
+                    timeout_s=2.5,
+                )
+                self.assertFalse(estop_telem["status"]["spin_360_active"])
+
+                await ws.send(json.dumps({"cmd": "clear_estop", "mode": 0}))
+                cleared_telem = await recv_until(
+                    ws,
+                    lambda m: m.get("type") == "telemetry" and (not m["status"]["estop_active"]) and m["mode"] == 0,
+                    timeout_s=2.5,
+                )
+                self.assertEqual(cleared_telem["mode"], 0)
+
+                await ws.send(json.dumps({"cmd": "nav_goal", "x": 0.65, "y": -0.35}))
+                goal_telem = await recv_until(
+                    ws,
+                    lambda m: (
+                        m.get("type") == "telemetry"
+                        and m["mode"] == 3
+                        and m.get("nav_goal") is not None
+                        and m["nav_goal"]["source"] == "nav_goal"
+                    ),
+                    timeout_s=2.5,
+                )
+                self.assertAlmostEqual(goal_telem["nav_goal"]["x"], 0.65, places=2)
+
+                await ws.send(json.dumps({"cmd": "return_home"}))
+                home_telem = await recv_until(
+                    ws,
+                    lambda m: (
+                        m.get("type") == "telemetry"
+                        and m.get("nav_goal") is not None
+                        and m["nav_goal"]["source"] == "return_home"
+                    ),
+                    timeout_s=2.5,
+                )
+                self.assertEqual(home_telem["nav_goal"]["x"], 0.0)
+                self.assertEqual(home_telem["nav_goal"]["y"], 0.0)
+
+                await ws.send(
+                    json.dumps(
+                        {
+                            "cmd": "tuning",
+                            "max_pwm_pct": 95,
+                            "left_trim_pct": -4,
+                            "right_trim_pct": 5,
+                            "scurve_kp": 1.15,
+                            "tof_pitch_deg": 3.5,
+                        }
+                    )
+                )
+                tuned_telem = await recv_until(
+                    ws,
+                    lambda m: (
+                        m.get("type") == "telemetry"
+                        and m["tuning"]["max_pwm_pct"] == 95
+                        and not m["status"]["use_mag"]
+                    ),
+                    timeout_s=2.5,
+                )
+                self.assertEqual(tuned_telem["tuning"]["left_trim_pct"], -4)
+                self.assertEqual(tuned_telem["tuning"]["right_trim_pct"], 5)
+                self.assertAlmostEqual(tuned_telem["tuning"]["scurve_kp"], 1.15, places=2)
+                self.assertAlmostEqual(tuned_telem["tuning"]["tof_pitch_deg"], 3.5, places=1)
+                self.assertTrue(tuned_telem["tuning"]["invert_left"])
+                self.assertFalse(tuned_telem["tuning"]["use_magnetometer"])
+
+                await ws.send(json.dumps({"cmd": "clear_map"}))
+                clear_ack = await recv_until(ws, lambda m: m.get("type") == "ack" and m.get("cmd") == "clear_map")
+                self.assertTrue(clear_ack["ok"])
+
+                await ws.send(json.dumps({"cmd": "map_source", "source": "slam"}))
+                slam_req_map = await recv_until(
+                    ws,
+                    lambda m: m.get("type") == "map" and m.get("requested_source") == "slam",
+                    timeout_s=2.5,
+                )
+                self.assertEqual(slam_req_map["source"], "fallback")
+
+                await ws.send(json.dumps({"cmd": "semi_auto_drive", "throttle_permille": 650, "steer_permille": 120}))
+                semi_telem = await recv_until(
+                    ws,
+                    lambda m: m.get("type") == "telemetry" and m.get("mode") == 2 and m["velocity"]["linear_mps"] > 0.05,
+                    timeout_s=2.5,
+                )
+                self.assertEqual(semi_telem["mode"], 2)
+
+                await ws.send(json.dumps({"cmd": "manual_drive", "throttle_permille": 0, "steer_permille": 0}))
+                manual_ack = await recv_until(ws, lambda m: m.get("type") == "ack" and m.get("cmd") == "manual_drive")
+                self.assertTrue(manual_ack["ok"])
+
+                await ws.send(json.dumps({"cmd": "zero_odom"}))
+                zero_ack = await recv_until(ws, lambda m: m.get("type") == "ack" and m.get("cmd") == "zero_odom")
+                self.assertTrue(zero_ack["ok"])
+
+                await ws.send(json.dumps({"cmd": "switch_runtime", "sim": False, "rover_ip": "192.168.0.222"}))
+                live_ack = await recv_until(ws, lambda m: m.get("type") == "ack" and m.get("cmd") == "switch_runtime")
+                self.assertTrue(live_ack["ok"])
+                live_telem = await recv_until(
+                    ws,
+                    lambda m: m.get("type") == "telemetry" and m.get("runtime_mode") == "udp_live",
+                    timeout_s=2.5,
+                )
+                self.assertEqual(live_telem["rover_ip"], "192.168.0.222")
+
+                await ws.send(json.dumps({"cmd": "switch_runtime", "sim": True}))
+                sim_ack = await recv_until(ws, lambda m: m.get("type") == "ack" and m.get("cmd") == "switch_runtime")
+                self.assertTrue(sim_ack["ok"])
+                sim_telem = await recv_until(
+                    ws,
+                    lambda m: m.get("type") == "telemetry" and m.get("runtime_mode") == "sim" and m.get("connected"),
+                    timeout_s=3.5,
+                )
+                self.assertTrue(sim_telem["connected"])
+
+        asyncio.run(scenario())
+
+    def test_03_icons_launchers_and_desktop_shortcuts(self) -> None:
+        svg_path = ASSETS_DIR / "rover_icon.svg"
+        png_path = ASSETS_DIR / "rover_icon.png"
+        ico_path = ASSETS_DIR / "rover_icon.ico"
+
+        self.assertTrue(svg_path.is_file())
+        self.assertIn("<svg", svg_path.read_text(encoding="utf-8"))
+
+        self.assertTrue(png_path.is_file())
+        with Image.open(png_path) as im:
+            self.assertEqual(im.size, (256, 256))
+            self.assertEqual(im.format, "PNG")
+
+        self.assertTrue(ico_path.is_file())
+        with Image.open(ico_path) as ico_im:
+            self.assertEqual(ico_im.format, "ICO")
+
+        linux_launch = SCRIPTS_DIR / "launch_rover_station.sh"
+        linux_desktop = SCRIPTS_DIR / "Rover2WD-Control.desktop"
+        linux_install = SCRIPTS_DIR / "install_linux_desktop.sh"
+        sync_script = SCRIPTS_DIR / "sync_to_ubuntu_host.py"
+        win_ps1 = SCRIPTS_DIR / "launch_rover_station.ps1"
+        win_bat = SCRIPTS_DIR / "launch_rover_station.bat"
+
+        for p in (linux_launch, linux_desktop, linux_install, sync_script, win_ps1, win_bat):
+            self.assertTrue(p.is_file(), f"Missing {p}")
+
+        for unix_file in (linux_launch, linux_desktop, linux_install):
+            self.assertNotIn(b"\r\n", unix_file.read_bytes(), f"CRLF found in {unix_file}")
+
+        install_text = linux_install.read_text(encoding="utf-8")
+        self.assertIn("rover_icon.png", install_text)
+        self.assertIn("metadata::trusted true", install_text)
+        self.assertIn(".local/share/applications/rover2wd-control.desktop", install_text)
+
+        launch_sh_text = linux_launch.read_text(encoding="utf-8")
+        self.assertIn("/opt/ros/*/setup.bash", launch_sh_text)
+        self.assertIn("trap cleanup EXIT INT TERM", launch_sh_text)
+
+        if os.name == "nt":
+            lnk_path = Path(os.path.expanduser("~")) / "Desktop" / "Rover2WD Control.lnk"
+            self.assertTrue(lnk_path.is_file(), f"Missing Windows Desktop shortcut {lnk_path}")
+            self.assertGreater(lnk_path.stat().st_size, 100)
+
+    def test_04_sync_script_safety_and_syntax(self) -> None:
+        sys.path.insert(0, str(SCRIPTS_DIR))
+        import sync_to_ubuntu_host
+
+        with self.assertRaises(ValueError):
+            sync_to_ubuntu_host.sync_and_deploy("192.168.0.112", "ayush", None, 0)
+
+    def test_05_zero_clash_idle_tx_and_s3_mode_sync(self) -> None:
+        sys.path.insert(0, str(DASHBOARD_DIR))
+        import server
+        from rover2wd_bridge.protocol_codec import (
+            AUX_SENS_L0X_REAR,
+            MODE_HIGH_SPEED_SCURVE,
+            RoverToAuxSensors,
+            RoverToPcTelemetry,
+        )
+
+        class _FakeSerial:
+            def __init__(self, rx_bytes: bytes) -> None:
+                self._buf = bytearray(rx_bytes)
+                self.tx_writes: list[bytes] = []
+
+            @property
+            def in_waiting(self) -> int:
+                return len(self._buf)
+
+            def read(self, n: int) -> bytes:
+                out = bytes(self._buf[:n])
+                del self._buf[:n]
+                return out
+
+            def write(self, data: bytes) -> int:
+                self.tx_writes.append(bytes(data))
+                return len(data)
+
+            def close(self) -> None:
+                pass
+
+        telem_s3 = RoverToPcTelemetry(seq=11, timestamp_ms=1000, mode=MODE_HIGH_SPEED_SCURVE)
+        aux_pkt = RoverToAuxSensors(seq=3, rear_mm=210, sensor_mask=AUX_SENS_L0X_REAR)
+        fake_ser = _FakeSerial(b"[ROVER] Booting...\r\n" + telem_s3.pack() + aux_pkt.pack())
+
+        st = server.SharedDashboardState("serial_live", "rover2wd.local", serial_port="COM_FAKE")
+        rt = server.StandaloneUdpRuntime(st, "127.0.0.1", cmd_port=0, telem_port=0, enable_sim=False, auto_serial=False)
+        rt.enable_serial = True
+        rt._serial_conn = fake_ser
+
+        rt.poll_rx()
+        self.assertEqual(rt._desired_mode, MODE_HIGH_SPEED_SCURVE)
+        self.assertEqual(st.mode, MODE_HIGH_SPEED_SCURVE)
+        self.assertEqual(st.rear_mm, 210)
+        self.assertTrue(st.connected)
+
+        for _ in range(5):
+            rt.transmit_tick()
+        self.assertEqual(len(fake_ser.tx_writes), 0)
+
+        ok, _ = rt.handle_command("manual_drive", {"throttle_permille": 500, "steer_permille": 0})
+        self.assertTrue(ok)
+        self.assertGreater(len(fake_ser.tx_writes), 0)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

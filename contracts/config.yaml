@@ -1,0 +1,127 @@
+# Master Hardware, Kinematics, Pinout & Network Configuration (FROZEN BY CARBON)
+
+robot:
+  name: rover2wd
+  drive_type: differential_2wd_caster
+
+geometry:
+  wheel_diameter_m: 0.065
+  wheel_radius_m: 0.0325
+  wheel_circumference_m: 0.2042035
+  wheel_width_m: 0.0245
+  chassis_body_width_m: 0.104
+  total_width_m: 0.1602
+  wheel_separation_m: 0.136        # Center-to-center track width (tunable +/- 2..4 mm)
+  total_length_m: 0.130
+  chassis_deck_height_m: 0.060
+  caster_offset_x_m: -0.048
+  caster_radius_m: 0.015
+
+  tof_mount:
+    x_m: 0.065
+    y_m: 0.000
+    z_m: 0.155
+    tof_pitch_deg: 0.0             # Positive = pitched downward toward floor
+    fov_horizontal_deg: 45.0
+    fov_vertical_deg: 45.0
+
+  imu_mount:
+    x_m: 0.000
+    y_m: 0.000
+    z_m: 0.065
+
+  nav2_footprint:
+    robot_radius_m: 0.115          # Padded from half-diagonal 0.103 m
+    polygon_m:
+      - [0.080, 0.095]
+      - [0.080, -0.095]
+      - [-0.080, -0.095]
+      - [-0.080, 0.095]
+
+electronics:
+  mcu: wemos_lolin32_lite
+  flash_mb: 4
+  forbidden_i2c_pins: [21, 22]     # GPIO 21 missing on LOLIN32 Lite; GPIO 22 is onboard LED
+  onboard_led_pin: 22              # Active-LOW status LED on LOLIN32 Lite
+
+  i2c:
+    sda_pin: 19
+    scl_pin: 23
+    default_clock_hz: 400000
+    fast_clock_hz: 1000000
+    tof_lpn_pin: 18
+
+  drv8833:
+    left_in1_pin: 25
+    left_in2_pin: 26
+    right_in3_pin: 27
+    right_in4_pin: 14
+    pwm_freq_hz: 20000
+    pwm_resolution_bits: 10        # 0..1023 duty via ESP32 Core v3.x ledcAttach(pin, freq, res)
+    default_max_pwm_pct: 70        # Protects 6V BO motors on 2S 8.4V Li-ion & prevents BMS trip
+    soft_start_ramp_ms: 150
+    left_trim_pct: 0
+    right_trim_pct: 0
+
+  encoders:
+    left_do_pin: 32
+    right_do_pin: 33
+    slots_per_rev: 20              # Tunable for 20-slot LM393 disc
+    debounce_min_pulse_us: 1500    # Rejects < 1.5 ms BO motor brush spikes in IRAM_ATTR ISR
+    auto_single_encoder_fallback: true
+
+  imu:
+    boot_gyro_calib_ms: 1500
+    madgwick_beta: 0.08
+    use_magnetometer: true         # Dashboard-toggleable (disable if BO motor magnets skew yaw)
+    probe_imu_addrs: [0x68, 0x69, 0x28, 0x4A]
+    probe_mag_addrs: [0x0D, 0x1E, 0x30]
+
+control:
+  max_linear_vel_mps: 0.75
+  max_angular_vel_radps: 4.20
+  cmd_vel_watchdog_ms: 500
+  scurve:
+    kp: 0.85
+    base_speed_pct: 62
+    emergency_stop_mm: 250
+    caution_slow_mm: 550
+    clear_cruise_mm: 950
+    ground_filter_margin_mm: 35
+    reverse_escape_ms: 380
+    pivot_escape_ms: 420
+    stall_detect_ms: 650
+
+mapping:
+  fallback_grid:
+    resolution_m: 0.04
+    width_cells: 200               # 8.0 m x 8.0 m local arena
+    height_cells: 200
+    origin_x_m: -4.0
+    origin_y_m: -4.0
+    log_odds_hit: 0.85
+    log_odds_miss: -0.35
+    log_odds_min: -4.0
+    log_odds_max: 4.0
+
+network:
+  wifi_ssid: "YOUR_WIFI_SSID"
+  wifi_password: "YOUR_WIFI_PASSWORD"
+  mdns_hostname: "rover2wd"
+  mdns_fqdn: "rover2wd.local"
+  rover_ip_hint: "rover2wd.local"
+  pc_ip_hint: "0.0.0.0"            # Auto-learned from first incoming PC packet or broadcast
+  rover_udp_cmd_port: 14550
+  pc_udp_telem_port: 14551
+  telem_rate_normal_hz: 25
+  telem_rate_highspeed_hz: 20
+  dashboard_host: "0.0.0.0"
+  dashboard_port: 8080
+  ota_http_path: "/update"
+  ubuntu_ros_host_ip: "192.168.0.111"
+  ubuntu_ros_host_user: "ayush"
+
+espnow_phase2:
+  enabled: true
+  s3_peer_mac: "00:00:00:00:00:00" # Set to Waveshare ESP32-S3 Remote STA MAC in Phase 2
+  downlink_rate_hz: 20

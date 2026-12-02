@@ -1,0 +1,729 @@
+#include <assert.h>
+#include <math.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+#include "auto_escape.h"
+#include "imu_yaw_math.h"
+#include "local_map_2d.h"
+#include "motor_ramp_math.h"
+#include "odometry_fusion.h"
+#include "protocol.h"
+#include "rover_arbitration.h"
+#include "tof_projection.h"
+#include "ultrasonic_filter.h"
+
+namespace {
+
+static constexpr float PI_F = 3.14159265359f;
+
+void fillSimulatedScanFrame(const float rover_x,
+                            const float rover_y,
+                            const float rover_yaw,
+                            float (*wallDistFn)(float wx, float wy, float dx, float dy),
+                            uint16_t out_tof_mm[64],
+                            uint16_t& out_rear_mm) {
+  const float cy = cosf(rover_yaw);
+  const float sy = sinf(rover_yaw);
+  for (int i = 0; i < 64; ++i) out_tof_mm[i] = ROVER2WD_TOF_INVALID_MM;
+
+  for (int c = 0; c < 8; ++c) {
+    float ux = 1.0f, uy = 0.0f, uz = 0.0f;
+    TofProjection::unitRay(8, 3, c, ux, uy, uz);
+    const float dx = ux * cy - uy * sy;
+    const float dy = ux * sy + uy * cy;
+    const float norm = hypotf(dx, dy);
+    const float d_wall_m = wallDistFn(rover_x + 0.050f * cy, rover_y + 0.050f * sy, dx / norm, dy / norm);
+    const uint16_t d_mm = (d_wall_m >= 3.9f)
+                              ? ROVER2WD_TOF_INVALID_MM
+                              : static_cast<uint16_t>(lroundf((d_wall_m / norm) * 1000.0f));
+    for (int r = 2; r <= 5; ++r) {
+      out_tof_mm[r * 8 + c] = d_mm;
+    }
+  }
+  const float rear_m = wallDistFn(rover_x - 0.075f * cy, rover_y - 0.075f * sy, -cy, -sy);
+  out_rear_mm = (rear_m >= 2.0f) ? ROVER2WD_TOF_INVALID_MM : static_cast<uint16_t>(lroundf(rear_m * 1000.0f));
+}
+
+// Boxed-in room around (0,0) EXCEPT a clear corridor heading East/South (-90 deg = -PI/2, i.e. y < 0):
+// North wall at x = +0.45m, South wall at x = -0.45m, West wall at y = +0.45m;
+// East side (y < 0) is open out to 2.25m!
+float boxWithSouthEastCorridor(float ox, float oy, float dx, float dy) {
+  float best = 4.0f;
+  if (dx > 1e-4f) {
+    float t = (0.45f - ox) / dx;
+    if (t > 0.0f && t < best) best = t;
+  }
+  if (dx < -1e-4f) {
+    float t = (-0.45f - ox) / dx;
+    if (t > 0.0f && t < best) best = t;
+  }
+  if (dy > 1e-4f) {
+    float t = (0.45f - oy) / dy;
+    if (t > 0.0f && t < best) best = t;
+  }
+  if (dy < -1e-4f) {
+    float t = (-2.25f - oy) / dy;
+    if (t > 0.0f && t < best) best = t;
+  }
+  return best;
+}
+
+void testTofGroundProjectionAllPitches() {
+  const float pitches[] = {-15.0f, -8.0f, 0.0f, 12.0f, 25.0f};
+  for (float pitch_deg : pitches) {
+    uint16_t cells[64];
+    for (int i = 0; i < 64; ++i) cells[i] = ROVER2WD_TOF_INVALID_MM;
+
+    const float pitch_rad = pitch_deg * TofProjection::DEG2RAD_F;
+    const float cp = cosf(pitch_rad), sp = sinf(pitch_rad);
+
+    // Place synthetic floor returns wherever a unit ray hits z = 0
+    for (int r = 0; r < 8; ++r) {
+      for (int c = 0; c < 8; ++c) {
+        float ux = 1.0f, uy = 0.0f, uz = 0.0f;
+        TofProjection::unitRay(8, r, c, ux, uy, uz);
+        const float rz = -ux * sp + uz * cp;
+        if (rz < -0.08f) {
+          const float d_floor_mm = (RoverConfig::TOF_MOUNT_Z_MM - 5.0f) / (-rz);
+          if (d_floor_mm > 50.0f && d_floor_mm < 3500.0f) {
+            cells[r * 8 + c] = static_cast<uint16_t>(lroundf(d_floor_mm));
+          }
+        }
+      }
+    }
+
+    uint16_t col_min[8];
+    uint16_t mf = 0, lc = 0, rc = 0;
+    TofProjection::computeClearances(cells, true, false, pitch_deg, col_min, mf, lc, rc);
+    assert(mf == ROVER2WD_TOF_INVALID_MM);
+    assert(lc == ROVER2WD_TOF_INVALID_MM);
+    assert(rc == ROVER2WD_TOF_INVALID_MM);
+
+    // Now put a real 200mm-high vertical box at 450mm across upper/mid rows in col 3
+    for (int r = 0; r <= 3; ++r) {
+      cells[r * 8 + 3] = 450u;
+    }
+    TofProjection::computeClearances(cells, true, false, pitch_deg, col_min, mf, lc, rc);
+    assert(mf < 600u);
+  }
+  printf("PASS testTofGroundProjectionAllPitches\n");
+}
+
+void test2DMapMemoryAnd360HeadingSelection() {
+  LocalMap2D map;
+  uint16_t tof[64];
+  uint16_t rear_mm = ROVER2WD_TOF_INVALID_MM;
+
+  // Sweep 360 degrees in 15-degree steps and populate persistent 2D map memory
+  for (int k = 0; k < 24; ++k) {
+    const float yaw = static_cast<float>(k) * (2.0f * PI_F / 24.0f);
+    fillSimulatedScanFrame(0.0f, 0.0f, yaw, boxWithSouthEastCorridor, tof, rear_mm);
+    map.updateFromSensors(0.0f, 0.0f, yaw, tof, true, ROVER2WD_TOF_CELLS_8X8, 0.0f, rear_mm, true);
+  }
+
+  // Verify walls on +X, -X, +Y are occupied, and corridor along -Y (yaw = -PI/2) is free
+  assert(map.getCellWorld(0.45f, 0.0f) >= LocalMap2D::OCC_THRESH);
+  assert(map.getCellWorld(-0.45f, 0.0f) >= LocalMap2D::OCC_THRESH);
+  assert(map.getCellWorld(0.0f, 0.45f) >= LocalMap2D::OCC_THRESH);
+  assert(map.getCellWorld(0.0f, -0.95f) <= LocalMap2D::FREE_THRESH);
+
+  const CorridorScoreResult best = map.scoreBestCorridor(0.0f, 0.0f, 0.0f, 0.30f);
+  assert(best.found_clear);
+  assert(best.best_clear_m >= 1.50f);
+  assert(fabsf(AutoEscape::wrapPi(best.best_yaw_rad - (-PI_F * 0.5f))) < 0.20f);
+
+  // Test persistent rolling recenter preserves remembered world wall
+  map.recenterAround(1.60f, 0.0f);
+  assert(map.getCellWorld(0.45f, 0.0f) >= LocalMap2D::OCC_THRESH);
+  printf("PASS test2DMapMemoryAnd360HeadingSelection\n");
+}
+
+void testRearVl53l0xReverseGuardAndStuckEscape() {
+  LocalMap2D map;
+  AutoEscape::State esc;
+  esc.reset();
+
+  int16_t out_l = 0, out_r = 0;
+  bool out_brake = false;
+
+  // 1) Front blocked + Rear clear -> enters REVERSE with negative commands
+  AutoEscape::Input in{};
+  in.now_ms = 1000;
+  in.dt_sec = 0.01f;
+  in.imu_ok = true;
+  in.enc_alive = true;
+  in.odom_yaw_rad = 0.0f;
+  in.min_front_mm = 170u;
+  in.left_clear_mm = 700u;
+  in.right_clear_mm = 300u;
+  in.stop_mm = 250u;
+  in.max_cap = 850.0f;
+  in.rear_ok = true;
+  in.rear_mm = 750u;
+  in.rear_blocked = false;
+  in.map = &map;
+
+  assert(esc.step(in, out_l, out_r, out_brake));
+  assert(esc.phase == AutoEscape::Phase::REVERSE);
+  assert(out_l < 0 && out_r < 0);
+
+  // 2) While reversing, rear obstacle appears (< 180mm) -> immediately brakes & aborts to PIVOT
+  in.now_ms = 1100;
+  in.rear_mm = 130u;
+  in.rear_blocked = true;
+  assert(esc.step(in, out_l, out_r, out_brake));
+  assert(esc.phase == AutoEscape::Phase::PIVOT);
+  assert(out_brake);
+
+  // 3) Curved driving stall detection triggers escape
+  esc.reset();
+  in.now_ms = 2000;
+  in.min_front_mm = 800u;
+  in.rear_mm = 800u;
+  in.rear_blocked = false;
+  in.applied_left_permille = 160;
+  in.applied_right_permille = 580;
+  in.linear_vel_mps = 0.005f;
+  in.angular_vel_radps = 0.01f;
+  assert(!esc.step(in, out_l, out_r, out_brake));
+  in.now_ms = 2700;
+  assert(esc.step(in, out_l, out_r, out_brake));
+  assert(esc.phase == AutoEscape::Phase::REVERSE);
+
+  // 4) Reverse stall aborts REVERSE into PIVOT
+  in.now_ms = 2720;
+  in.applied_left_permille = -400;
+  in.applied_right_permille = -400;
+  assert(esc.step(in, out_l, out_r, out_brake));
+  in.now_ms = 3060;
+  assert(esc.step(in, out_l, out_r, out_brake));
+  assert(esc.phase == AutoEscape::Phase::PIVOT);
+
+  // 5) Boxed-in scenario triggers 360 scan, populates 2D map, picks -PI/2 corridor, turns & exits
+  esc.reset();
+  uint16_t tof[64];
+  uint16_t rear_mm = 4000u;
+  in.now_ms = 5000;
+  in.odom_x_m = 0.0f;
+  in.odom_y_m = 0.0f;
+  in.odom_yaw_rad = 0.0f;
+  in.min_front_mm = 180u;
+  in.left_clear_mm = 250u;
+  in.right_clear_mm = 250u;
+  in.rear_mm = 140u;
+  in.rear_blocked = true;
+  in.applied_left_permille = 0;
+  in.applied_right_permille = 0;
+  assert(esc.step(in, out_l, out_r, out_brake));
+  assert(esc.phase == AutoEscape::Phase::SCAN_360);
+
+  for (int step = 1; step <= 40; ++step) {
+    in.now_ms = 5000u + static_cast<uint32_t>(step * 100);
+    in.dt_sec = 0.10f;
+    in.odom_yaw_rad = AutoEscape::wrapPi(static_cast<float>(step) * (2.0f * PI_F / 36.0f));
+    fillSimulatedScanFrame(0.0f, 0.0f, in.odom_yaw_rad, boxWithSouthEastCorridor, tof, rear_mm);
+    map.updateFromSensors(0.0f, 0.0f, in.odom_yaw_rad, tof, true, ROVER2WD_TOF_CELLS_8X8, 0.0f, rear_mm, true);
+    in.rear_mm = rear_mm;
+    in.rear_blocked = (rear_mm < 180u);
+    in.min_front_mm = (fabsf(AutoEscape::wrapPi(in.odom_yaw_rad - (-PI_F * 0.5f))) < 0.35f) ? 1800u : 220u;
+    esc.step(in, out_l, out_r, out_brake);
+    if (esc.phase == AutoEscape::Phase::TURN_TO_BEST) {
+      break;
+    }
+  }
+  assert(esc.phase == AutoEscape::Phase::TURN_TO_BEST);
+  assert(fabsf(AutoEscape::wrapPi(esc.target_yaw_rad - (-PI_F * 0.5f))) < 0.22f);
+
+  // Align yaw to target_yaw_rad -> exits cleanly
+  in.now_ms += 200u;
+  in.odom_yaw_rad = esc.target_yaw_rad;
+  in.min_front_mm = 1800u;
+  assert(!esc.step(in, out_l, out_r, out_brake));
+  assert(esc.phase == AutoEscape::Phase::NONE);
+
+  printf("PASS testRearVl53l0xReverseGuardAndStuckEscape\n");
+}
+
+void testYawContinuityAndMagCalibration() {
+  ImuYawMath::DualYawTracker tracker;
+  tracker.reset();
+
+  float q6w = cosf(0.6f), q6x = 0.0f, q6y = 0.0f, q6z = sinf(0.6f);
+  float q9w = cosf(1.4f), q9x = 0.0f, q9y = 0.0f, q9z = sinf(1.4f);  // 2.8 rad mag yaw!
+  float out_qw = 1.0f, out_qx = 0.0f, out_qy = 0.0f, out_qz = 0.0f;
+
+  // Run in 6-DOF with gz = 0, initial yaw = 1.2 rad
+  tracker.yaw_6dof_rad = 1.2f;
+  tracker.yaw_out_rad = 1.2f;
+  tracker.step(false, true, 0.0f, 0.01f, q6w, q6x, q6y, q6z, q9w, q9x, q9y, q9z,
+               out_qw, out_qx, out_qy, out_qz);
+  const float yaw_before = tracker.yaw_out_rad;
+  assert(fabsf(yaw_before - 1.2f) < 1e-4f);
+
+  // Toggle use_magnetometer ON -> must NOT jump toward 2.8 rad!
+  tracker.step(true, true, 0.0f, 0.01f, q6w, q6x, q6y, q6z, q9w, q9x, q9y, q9z,
+               out_qw, out_qx, out_qy, out_qz);
+  assert(fabsf(ImuYawMath::wrapPi(tracker.yaw_out_rad - yaw_before)) < 1e-4f);
+  assert(fabsf(ImuYawMath::wrapPi(ImuYawMath::quatYaw(out_qw, out_qx, out_qy, out_qz) - yaw_before)) < 1e-4f);
+
+  // Rotate 9-DOF by +0.3 rad and toggle OFF -> must NOT jump!
+  q9w = cosf(1.55f);
+  q9z = sinf(1.55f);
+  tracker.step(true, true, 0.0f, 0.01f, q6w, q6x, q6y, q6z, q9w, q9x, q9y, q9z,
+               out_qw, out_qx, out_qy, out_qz);
+  const float yaw_9dof = tracker.yaw_out_rad;
+  assert(fabsf(ImuYawMath::wrapPi(yaw_9dof - 1.5f)) < 1e-3f);
+
+  tracker.step(false, true, 0.0f, 0.01f, q6w, q6x, q6y, q6z, q9w, q9x, q9y, q9z,
+               out_qw, out_qx, out_qy, out_qz);
+  assert(fabsf(ImuYawMath::wrapPi(tracker.yaw_out_rad - yaw_9dof)) < 1e-4f);
+  assert(fabsf(ImuYawMath::wrapPi(ImuYawMath::quatYaw(out_qw, out_qx, out_qy, out_qz) - yaw_9dof)) < 1e-4f);
+
+  // Zero yaw resets both yaw_out_rad and quaternion yaw
+  tracker.zeroYaw(q6w, q6x, q6y, q6z, true, ImuYawMath::quatYaw(q9w, q9x, q9y, q9z));
+  assert(fabsf(tracker.yaw_out_rad) < 1e-5f);
+  assert(fabsf(ImuYawMath::quatYaw(q6w, q6x, q6y, q6z)) < 1e-4f);
+
+  // Magnetometer hard-iron calibrator + EMI spike gating
+  ImuYawMath::MagCalibrator cal;
+  cal.reset(false);
+  const float bx = 2500.0f, by = -1800.0f, bz = 400.0f, rad = 900.0f;
+  for (int i = 0; i < 36; ++i) {
+    float a = static_cast<float>(i) * (2.0f * PI_F / 36.0f);
+    float mx = bx + rad * cosf(a);
+    float my = by + rad * sinf(a);
+    float mz = bz;
+    cal.updateAndFilter(mx, my, mz, 220.0f);
+  }
+  assert(cal.calibrated);
+  float test_mx = bx + rad, test_my = by, test_mz = bz;
+  assert(cal.updateAndFilter(test_mx, test_my, test_mz, 220.0f));
+  assert(fabsf(test_mx - rad) < 5.0f && fabsf(test_my) < 5.0f);
+  float spike_mx = bx + rad * 4.0f, spike_my = by, spike_mz = bz;
+  assert(!cal.updateAndFilter(spike_mx, spike_my, spike_mz, 220.0f));
+
+  printf("PASS testYawContinuityAndMagCalibration\n");
+}
+
+void testPcS3SourceArbitration() {
+  RoverArbitration::ArbiterState arb;
+  const uint8_t mac[6] = {0x44, 0x1B, 0xF6, 0x85, 0xE0, 0x18};
+  arb.init(false, mac);
+  assert(arb.tuning.max_pwm_pct == 85u);
+  assert(!arb.tuning.use_magnetometer);
+  assert((arb.tuning.flags & TUNE_FLAG_INVERT_LEFT) != 0);
+
+  // PC puts rover in ROS2_NAV and sends velocity
+  PcToRoverCmd pc{};
+  pc.sof0 = ROVER2WD_SOF0;
+  pc.sof1 = ROVER2WD_SOF1;
+  pc.pkt_type = PKT_PC_TO_ROVER_CMD;
+  pc.version = ROVER2WD_PROTO_VERSION;
+  pc.mode = MODE_ROS2_NAV;
+  pc.linear_vel_mps = 0.40f;
+  arb.applyPcCmd(pc, 100);
+  assert(arb.cmd.requested_mode == MODE_ROS2_NAV);
+  assert(fabsf(arb.cmd.linear_vel_mps - 0.40f) < 1e-4f);
+
+  // Idle S3 packet (MANUAL, 0 stick) must NOT revert PC mode or PC nav velocity!
+  S3ToRoverCmd s3{};
+  s3.magic = ROVER2WD_ESPNOW_MAGIC;
+  s3.pkt_type = PKT_ESPNOW_S3_CMD;
+  s3.mode = MODE_MANUAL;
+  s3.flags = S3_FLAG_INVERT_LEFT;
+  s3.max_pwm_pct = 85;
+  arb.applyS3Cmd(s3, mac, 120);
+  assert(arb.cmd.requested_mode == MODE_ROS2_NAV);
+  assert(fabsf(arb.cmd.linear_vel_mps - 0.40f) < 1e-4f);
+
+  // S3 pushes non-zero stick -> immediately overrides PC nav velocity
+  s3.throttle_permille = 650;
+  arb.applyS3Cmd(s3, mac, 140);
+  assert(arb.cmd.throttle_permille == 650);
+  assert(fabsf(arb.cmd.linear_vel_mps) < 1e-5f);
+
+  // Idle PC packet during active S3 stick must NOT clobber S3 stick or mode
+  pc.linear_vel_mps = 0.50f;
+  arb.applyPcCmd(pc, 160);
+  assert(arb.cmd.throttle_permille == 650);
+
+  // S3 changes mode to S-CURVE and max_pwm_pct to 95 -> idle PC packets must NOT revert!
+  s3.throttle_permille = 0;
+  s3.mode = MODE_HIGH_SPEED_SCURVE;
+  s3.max_pwm_pct = 95;
+  arb.applyS3Cmd(s3, mac, 200);
+  assert(arb.cmd.requested_mode == MODE_HIGH_SPEED_SCURVE);
+  assert(arb.tuning.max_pwm_pct == 95);
+
+  pc.linear_vel_mps = 0.0f;
+  arb.applyPcCmd(pc, 220);
+  assert(arb.cmd.requested_mode == MODE_HIGH_SPEED_SCURVE);
+  assert(arb.tuning.max_pwm_pct == 95);
+
+  printf("PASS testPcS3SourceArbitration\n");
+}
+
+void testFrontCasterStuckDetector() {
+  AutoEscape::CasterStuckMonitor mon;
+  mon.reset();
+  uint16_t cols[8] = {1200u, 1180u, 1150u, 1100u, 1120u, 1160u, 1210u, 1250u};
+
+  // Jitter |gz|=0.35 spikes (net yaw < 0.16), spinning-tire wheel slip >= 0.08m with zero IMU accel,
+  // stationary median ToF (< 35mm) and Front/Rear US (< 25mm) -> triggers & rolls back odometry!
+  bool triggered = false;
+  bool rollback = false;
+  float ckpt_x = 0.0f;
+  float ckpt_y = 0.0f;
+  float fake_x = 1.25f;
+  float fake_y = 0.40f;
+  float jitter_yaw = 0.10f;
+  for (uint32_t t = 100u; t <= 900u; t += 20u) {
+    const float sign = ((t / 20u) % 2u == 0u) ? 1.0f : -1.0f;
+    const float ax = sign * 0.10f;
+    const float ay = -sign * 0.10f;
+    const float gz = sign * 0.35f;
+    jitter_yaw = 0.10f + sign * 0.05f;  // net change <= 0.10 rad (< 0.16) despite |gz|=0.35
+    if (t > 100u) {
+      fake_x += 0.004f;  // accumulates ~0.12m+ fake wheel slip over 600ms
+    }
+    cols[3] = static_cast<uint16_t>(1100 + static_cast<int>(sign) * 8);
+    if (mon.update(t, 0.02f, true, ax, ay, gz,
+                   1.0f, 0.0f, 0.0f, 0.0f,
+                   fake_x, fake_y, jitter_yaw,
+                   520, 520, true, true, 0.20f, 0.004f, 0.0f,
+                   true, cols, true, 900u, true, 950u,
+                   rollback, ckpt_x, ckpt_y)) {
+      triggered = true;
+      break;
+    }
+  }
+  assert(triggered);
+  assert(rollback);
+  assert(fabsf(ckpt_x - 1.25f) < 1e-4f);
+  assert(fabsf(ckpt_y - 0.40f) < 1e-4f);
+
+  // Trigger AutoEscape with caster_stuck -> marks virtual hazard 0.16m ahead, enters 120ms COAST -> 450ms REVERSE
+  LocalMap2D map;
+  AutoEscape::State esc;
+  esc.reset();
+  int16_t out_l = 0, out_r = 0;
+  bool out_brake = false;
+
+  AutoEscape::Input in{};
+  in.now_ms = 1000u;
+  in.dt_sec = 0.02f;
+  in.imu_ok = true;
+  in.enc_alive = true;
+  in.odom_x_m = 0.0f;
+  in.odom_y_m = 0.0f;
+  in.odom_yaw_rad = 0.0f;
+  in.min_front_mm = 1100u;
+  in.left_clear_mm = 900u;
+  in.right_clear_mm = 900u;
+  in.stop_mm = 250u;
+  in.max_cap = 680.0f;
+  in.rear_ok = true;
+  in.rear_mm = 900u;
+  in.rear_blocked = false;
+  in.caster_stuck = true;
+  in.map = &map;
+
+  assert(esc.step(in, out_l, out_r, out_brake));
+  assert(esc.phase == AutoEscape::Phase::COAST);
+  assert(esc.isCoasting());
+  assert(out_l == 0 && out_r == 0 && !out_brake);
+  assert(map.getCellWorld(0.16f, 0.0f) >= LocalMap2D::OCC_THRESH);
+
+  in.caster_stuck = false;
+  in.now_ms = 1120u;  // 120ms Hi-Z coast elapsed -> enters Rear-US-guarded REVERSE
+  assert(esc.step(in, out_l, out_r, out_brake));
+  assert(esc.phase == AutoEscape::Phase::REVERSE);
+  assert(out_l < 0 && out_r < 0);
+
+  // Stays in REVERSE at 1400ms (+280ms) until ~450ms un-wedge finishes
+  in.now_ms = 1400u;
+  assert(esc.step(in, out_l, out_r, out_brake));
+  assert(esc.phase == AutoEscape::Phase::REVERSE);
+  in.now_ms = 1580u;
+  assert(esc.step(in, out_l, out_r, out_brake));
+  assert(esc.phase == AutoEscape::Phase::PIVOT);
+
+  // Second caster-stuck within 7.5s triggers COAST -> 450ms REVERSE -> escalates straight to SCAN_360!
+  esc.phase = AutoEscape::Phase::NONE;
+  in.now_ms = 2000u;
+  in.caster_stuck = true;
+  assert(esc.step(in, out_l, out_r, out_brake));
+  assert(esc.phase == AutoEscape::Phase::COAST);
+  in.caster_stuck = false;
+  in.now_ms = 2120u;
+  assert(esc.step(in, out_l, out_r, out_brake));
+  assert(esc.phase == AutoEscape::Phase::REVERSE);
+  in.now_ms = 2580u;
+  assert(esc.step(in, out_l, out_r, out_brake));
+  assert(esc.phase == AutoEscape::Phase::SCAN_360);
+
+  printf("PASS testFrontCasterStuckDetector\n");
+}
+
+void testBrownoutRampAndStagger() {
+  MotorRampMath::DualRampState ramp;
+  ramp.reset();
+  bool hw_brake = false;
+
+  // 1) Dual-wheel launch from 0 -> right wheel staggered by 45ms, left ramps softly over 380ms
+  ramp.step(680.0f, 680.0f, 850.0f, 0.01f, 100u, false, hw_brake);
+  assert(!hw_brake);
+  assert(ramp.left > 0.0f && ramp.left < 35.0f);
+  assert(fabsf(ramp.right) < 1e-5f);
+
+  ramp.step(680.0f, 680.0f, 850.0f, 0.01f, 130u, false, hw_brake);
+  assert(fabsf(ramp.right) < 1e-5f);
+
+  // After 45ms stagger elapses, right wheel ramps up cleanly too
+  ramp.step(680.0f, 680.0f, 850.0f, 0.01f, 150u, false, hw_brake);
+  assert(ramp.right > 0.0f && ramp.left > ramp.right);
+
+  // 2) Ramp up past 150 permille, then command zero -> smooth decel ramp (does NOT snap immediately to 0)
+  for (uint32_t t = 160u; t <= 300u; t += 10u) {
+    ramp.step(680.0f, 680.0f, 850.0f, 0.01f, t, false, hw_brake);
+  }
+  const float prev_l = ramp.left;
+  assert(prev_l > 300.0f && ramp.right > 200.0f);
+  ramp.step(0.0f, 0.0f, 850.0f, 0.01f, 310u, false, hw_brake);
+  assert(ramp.left > 100.0f && ramp.left < prev_l);
+
+  // 3) Reversal from speed triggers 160ms Hi-Z coast (0,0,no hw_brake)
+  ramp.step(-400.0f, -400.0f, 850.0f, 0.01f, 320u, false, hw_brake);
+  assert(!hw_brake);
+  assert(fabsf(ramp.left) < 1e-5f && fabsf(ramp.right) < 1e-5f);
+
+  ramp.step(-400.0f, -400.0f, 850.0f, 0.01f, 470u, false, hw_brake);
+  assert(fabsf(ramp.left) < 1e-5f && fabsf(ramp.right) < 1e-5f);
+
+  ramp.step(-400.0f, -400.0f, 850.0f, 0.01f, 485u, false, hw_brake);
+  assert(ramp.left < 0.0f);
+
+  // 4) Active brake request from speed -> coast Hi-Z for 160ms first (hw_brake=false), then hold
+  for (uint32_t t = 495u; t <= 620u; t += 10u) {
+    ramp.step(-400.0f, -400.0f, 850.0f, 0.01f, t, false, hw_brake);
+  }
+  assert(ramp.left < -150.0f);
+  ramp.step(0.0f, 0.0f, 850.0f, 0.01f, 630u, true, hw_brake);
+  assert(!hw_brake);
+  assert(fabsf(ramp.left) < 1e-5f);
+  ramp.step(0.0f, 0.0f, 850.0f, 0.01f, 800u, true, hw_brake);
+  assert(hw_brake);
+
+  // 5) Brownout throttling scales max cap down and softens ramp
+  float bo_cap = 850.0f;
+  float bo_ramp_ms = static_cast<float>(RoverConfig::DRV_SOFT_START_RAMP_MS);
+  MotorRampMath::applyBrownoutThrottle(bo_cap, bo_ramp_ms, 2u);
+  assert(bo_cap < 850.0f && bo_cap >= 400.0f);
+  assert(bo_ramp_ms > static_cast<float>(RoverConfig::DRV_SOFT_START_RAMP_MS));
+
+  printf("PASS testBrownoutRampAndStagger\n");
+}
+
+void testDualAlternatingUltrasonics() {
+  UltrasonicFilter::PingScheduler sched;
+  sched.reset();
+  uint8_t ch = 99u;
+  assert(sched.pollNextChannel(100u, ch) && ch == 0u);  // Front 0 deg
+  assert(!sched.pollNextChannel(130u, ch));             // < 50ms -> wait
+  assert(sched.pollNextChannel(150u, ch) && ch == 1u);  // Rear 180 deg at +50ms
+  assert(sched.pollNextChannel(200u, ch) && ch == 0u);  // Front 0 deg at +50ms
+
+  UltrasonicFilter::ChannelFilter front_us;
+  front_us.reset();
+  // Reject spike < 120us and out-of-range > 23500us
+  assert(!UltrasonicFilter::ChannelFilter::isValidPulse(500u, 80u));
+  assert(!UltrasonicFilter::ChannelFilter::isValidPulse(500u, 25000u));
+  front_us.onEcho(80u, 100u);
+  assert(!front_us.detected);
+
+  // Require 3 valid samples before detected=true (~1000us -> ~171mm)
+  front_us.onEcho(1000u, 150u);
+  assert(!front_us.detected);
+  front_us.onEcho(1000u, 250u);
+  assert(!front_us.detected);
+  front_us.onEcho(1000u, 350u);
+  assert(front_us.detected);
+  assert(front_us.dist_mm >= 165u && front_us.dist_mm <= 178u);
+
+  // Timeout (>450ms) resets distance to invalid and drops detected after 6 misses
+  front_us.checkTimeout(810u);
+  assert(front_us.dist_mm == ROVER2WD_TOF_INVALID_MM);
+  for (int i = 0; i < 6; ++i) {
+    front_us.checkTimeout(810u + static_cast<uint32_t>(i * 50));
+  }
+  assert(!front_us.detected);
+
+  // Integrate Front (0 deg) and Rear (180 deg) US into LocalMap2D
+  LocalMap2D map;
+  uint16_t dummy_tof[64];
+  for (int i = 0; i < 64; ++i) dummy_tof[i] = ROVER2WD_TOF_INVALID_MM;
+  for (int k = 0; k < 4; ++k) {
+    map.updateFromSensors(0.0f, 0.0f, 0.0f, dummy_tof, false, ROVER2WD_TOF_CELLS_8X8, 0.0f,
+                          320u, true, 180u, true);
+  }
+  assert(map.getCellWorld(0.255f, 0.0f) >= LocalMap2D::OCC_THRESH);
+  assert(map.getCellWorld(-0.395f, 0.0f) >= LocalMap2D::OCC_THRESH);
+
+  printf("PASS testDualAlternatingUltrasonics\n");
+}
+
+void testUltrasonicFloorClutterRejection() {
+  // Steady ~190mm floor echoes (~1108 us) with open ToF corridor (1400mm) -> NEVER false-block front or rear
+  UltrasonicFilter::ChannelFilter us_f;
+  UltrasonicFilter::ChannelFilter us_r;
+  us_f.reset();
+  us_r.reset();
+
+  for (uint32_t k = 0; k < 6u; ++k) {
+    const uint32_t t = 100u + k * 100u;
+    us_f.onEcho(1108u, t);
+    us_r.onEcho(1120u, t + 50u);
+    us_f.updateFloorBaseline(true, 0.0f, true);
+    us_r.updateFloorBaseline(true, 0.0f, true);
+  }
+  assert(us_f.detected && us_f.floor_locked);
+  assert(us_f.isFloorClutter(0.0f));
+  assert(us_r.isFloorClutter(0.0f));
+  assert(!UltrasonicFilter::evaluateFrontBlock(us_f, true, 1400u, RoverConfig::FRONT_US_STOP_MM, 0.0f, 400));
+  assert(!UltrasonicFilter::evaluateRearBlock(us_r, true, RoverConfig::REAR_GUARD_STOP_MM, 0.0f, -400));
+
+  // Single-sample outlier glitch (90mm = 525us) inside clean 1200mm (7000us) stream -> rejected by MAD gate
+  UltrasonicFilter::ChannelFilter mad_f;
+  mad_f.reset();
+  for (uint32_t k = 0; k < 5u; ++k) {
+    mad_f.onEcho(7000u, 100u + k * 100u);
+  }
+  mad_f.onEcho(525u, 600u);
+  assert(mad_f.dist_mm >= 1150u);
+
+  // ToF-corroborated obstacle at 175mm (1020us) with ToF=210mm -> blocks forward!
+  assert(UltrasonicFilter::evaluateFrontBlock(us_f, true, 210u, RoverConfig::FRONT_US_STOP_MM, 0.0f, 300));
+
+  // Actively approaching obstacle inside floor band -> range_rate drops below -65 mm/s -> blocks!
+  us_f.onEcho(990u, 700u);   // ~170mm
+  us_f.onEcho(840u, 800u);   // ~144mm
+  us_f.onEcho(730u, 900u);   // ~125mm
+  assert(us_f.range_rate_mmps < -65.0f);
+  assert(UltrasonicFilter::evaluateFrontBlock(us_f, true, 1400u, RoverConfig::FRONT_US_STOP_MM, 0.0f, 350));
+
+  // Real <105mm close obstacle -> hard-blocks front & rear immediately
+  us_r.onEcho(525u, 700u);  // ~90mm
+  us_r.onEcho(525u, 800u);  // ~90mm -> 2 consecutive shifted echoes bypass single-spike gate
+  us_r.onEcho(525u, 900u);
+  assert(us_r.dist_mm < RoverConfig::REAR_US_HARD_STOP_MM);
+  assert(UltrasonicFilter::evaluateRearBlock(us_r, true, RoverConfig::REAR_GUARD_STOP_MM, 0.0f, 0));
+
+  printf("PASS testUltrasonicFloorClutterRejection\n");
+}
+
+void testThreeTierOdometryFusion() {
+  const float wheel_sep = 0.136f;
+  const float mpt = 0.01021f;
+
+  // Tier 1: healthy dual encoders
+  OdometryFusion::State st;
+  st.reset();
+  OdometryFusion::Input in{};
+  in.dt_sec = 0.02f;
+  in.meters_per_tick = mpt;
+  in.wheel_sep_m = wheel_sep;
+  in.applied_left_pm = 450;
+  in.applied_right_pm = 450;
+  in.imu_ok = true;
+  in.imu_yaw_rad = 0.0f;
+  in.gyro_z_radps = 0.0f;
+  in.d_left_ticks = 2;
+  in.d_right_ticks = 2;
+  auto out = st.step(in);
+  assert(out.active_tier == 1u);
+  assert(fabsf(out.ds_center_m - 2.0f * mpt) < 1e-4f);
+
+  // Tier 2A: Left encoder dies mid-drive (>420ms with right ticking) -> auto rigid-body gyro inference
+  in.d_left_ticks = 0;
+  in.d_right_ticks = 3;
+  in.imu_yaw_rad = 0.10f;
+  in.gyro_z_radps = 0.50f;
+  for (int i = 0; i < 25; ++i) {
+    in.imu_yaw_rad += 0.01f;
+    out = st.step(in);
+  }
+  assert(out.left_fault && !out.right_fault);
+  assert(out.active_tier == 2u);
+  const float expected_ds_r = 3.0f * mpt - 0.5f * wheel_sep * 0.01f;
+  assert(fabsf(out.ds_center_m - expected_ds_r) < 1e-4f);
+
+  // Tier 2B: Fresh state where right encoder dies -> uses left + 0.5 * W * d_yaw
+  st.reset();
+  in.d_left_ticks = 2;
+  in.d_right_ticks = 2;
+  in.imu_yaw_rad = 0.0f;
+  st.step(in);
+  in.d_right_ticks = 0;
+  in.d_left_ticks = 3;
+  in.gyro_z_radps = -0.50f;
+  for (int i = 0; i < 25; ++i) {
+    in.imu_yaw_rad -= 0.01f;
+    out = st.step(in);
+  }
+  assert(out.right_fault && !out.left_fault);
+  assert(out.active_tier == 2u);
+  const float expected_ds_l = 3.0f * mpt + 0.5f * wheel_sep * (-0.01f);
+  assert(fabsf(out.ds_center_m - expected_ds_l) < 1e-4f);
+
+  // Kill left encoder while IMU confirms motion -> both encoders now faulted -> enters Tier 3
+  in.d_left_ticks = 0;
+  in.d_right_ticks = 0;
+  in.gyro_z_radps = 0.45f;
+  for (int i = 0; i < 25; ++i) {
+    out = st.step(in);
+  }
+  assert(out.both_fault);
+  assert(out.active_tier == 3u);
+
+  // Tier 3A: Both encoders dead & IMU+ToF stationary -> freezes motion (no phantom wall drift!)
+  in.gyro_z_radps = 0.0f;
+  in.accel_x_mps2 = 0.0f;
+  in.accel_y_mps2 = 0.0f;
+  in.tof_ok = true;
+  in.tof_min_front_mm = 1000u;
+  for (int i = 0; i < 10; ++i) {
+    out = st.step(in);
+  }
+  assert(out.both_fault);
+  assert(out.active_tier == 3u);
+  assert(out.motion_frozen);
+  assert(fabsf(out.ds_center_m) < 1e-6f);
+
+  // Tier 3B: Both dead while moving toward wall (ToF shrinks 10mm/step, IMU vibrates) -> positive fused motion
+  in.accel_x_mps2 = 0.8f;
+  in.tof_min_front_mm = 990u;
+  out = st.step(in);
+  assert(!out.motion_frozen);
+  assert(out.ds_center_m > 0.001f);
+
+  printf("PASS testThreeTierOdometryFusion\n");
+}
+
+}  // namespace
+
+int main() {
+  testTofGroundProjectionAllPitches();
+  test2DMapMemoryAnd360HeadingSelection();
+  testRearVl53l0xReverseGuardAndStuckEscape();
+  testYawContinuityAndMagCalibration();
+  testPcS3SourceArbitration();
+  testFrontCasterStuckDetector();
+  testBrownoutRampAndStagger();
+  testDualAlternatingUltrasonics();
+  testUltrasonicFloorClutterRejection();
+  testThreeTierOdometryFusion();
+  printf("ALL_ROVER_FW_UNIT_TESTS_PASSED\n");
+  return 0;
+}

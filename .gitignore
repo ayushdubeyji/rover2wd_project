@@ -1,0 +1,25 @@
+# PlatformIO & C/C++ build artifacts
+.pio/
+build/
+*.bin
+*.elf
+*.o
+*.a
+*.exe
+
+# Python & Pytest
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# ROS 2 build/install
+ros2_ws/build/
+ros2_ws/install/
+ros2_ws/log/
+
+# Local secrets & credentials (copy wifi_config.h.example -> wifi_config.h)
+firmware/include/wifi_config.h
+.env
+*.env
+*.key
+*.pem

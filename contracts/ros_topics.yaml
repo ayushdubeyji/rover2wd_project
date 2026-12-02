@@ -1,0 +1,146 @@
+# Canonical ROS 2 Topics, Services, Actions & TF Tree Contract (FROZEN BY CARBON)
+
+tf_tree:
+  root_frame: map
+  odom_frame: odom
+  base_frame: base_link
+  sensor_frames:
+    tof_frame: tof_link
+    imu_frame: imu_link
+    left_wheel_frame: left_wheel_link
+    right_wheel_frame: right_wheel_link
+    caster_frame: caster_link
+  transforms:
+    - parent: map
+      child: odom
+      publisher: slam_toolbox_or_fallback_mapper
+      dynamic: true
+    - parent: odom
+      child: base_link
+      publisher: ekf_filter_node
+      dynamic: true
+    - parent: base_link
+      child: tof_link
+      publisher: robot_state_publisher
+      dynamic: false
+      xyz_m: [0.065, 0.0, 0.155]
+      rpy_rad: [0.0, 0.0, 0.0]   # pitch adjusted dynamically via tof_pitch_deg if non-zero
+    - parent: base_link
+      child: imu_link
+      publisher: robot_state_publisher
+      dynamic: false
+      xyz_m: [0.0, 0.0, 0.065]
+      rpy_rad: [0.0, 0.0, 0.0]
+
+topics:
+  # Sensor & Telemetry Topics (Published by rover2wd_bridge / sim_node)
+  wheel_odom:
+    name: /odom/wheel
+    type: nav_msgs/msg/Odometry
+    frame_id: odom
+    child_frame_id: base_link
+    rate_hz: 25
+    qos: sensor_data
+
+  imu_data:
+    name: /imu/data
+    type: sensor_msgs/msg/Imu
+    frame_id: imu_link
+    rate_hz: 25
+    qos: sensor_data
+
+  tof_grid:
+    name: /tof/grid
+    type: std_msgs/msg/Float32MultiArray
+    description: "Row-major VL53L5CX millimeter grid (length 16 for 4x4 @ 60Hz or 64 for 8x8 @ 15Hz; invalid sanitized to 4000.0)"
+    rate_hz: 25
+    qos: sensor_data
+
+  tof_points:
+    name: /tof/points
+    type: sensor_msgs/msg/PointCloud2
+    frame_id: tof_link
+    rate_hz: 15
+    qos: sensor_data
+
+  laser_scan:
+    name: /scan
+    type: sensor_msgs/msg/LaserScan
+    frame_id: tof_link
+    description: "Horizontal obstacle scan extracted from VL53L5CX frustum after ground/ceiling rejection using z=0.155m and tof_pitch_deg"
+    rate_hz: 15
+    qos: sensor_data
+
+  rover_status:
+    name: /rover/telemetry_json
+    type: std_msgs/msg/String
+    description: "JSON summary of mode, battery_mv, wifi_channel, espnow_ready, enc_ticks, pwm, imu_addr, mag_addr"
+    rate_hz: 10
+    qos: default
+
+  # Fusion & Mapping Topics
+  filtered_odom:
+    name: /odometry/filtered
+    type: nav_msgs/msg/Odometry
+    frame_id: odom
+    child_frame_id: base_link
+    publisher: robot_localization/ekf_node
+    rate_hz: 30
+
+  slam_map:
+    name: /map
+    type: nav_msgs/msg/OccupancyGrid
+    frame_id: map
+    publisher: slam_toolbox
+    qos: transient_local
+
+  fallback_map:
+    name: /rover/map_fallback
+    type: nav_msgs/msg/OccupancyGrid
+    frame_id: map
+    publisher: rover2wd_bridge/fallback_mapper_node
+    description: "Lightweight probabilistic Bresenham 2D log-odds occupancy grid for featureless hallways"
+    qos: transient_local
+
+  # Control & Tuning Topics (Subscribed by rover2wd_bridge / sim_node)
+  cmd_vel:
+    name: /cmd_vel
+    type: geometry_msgs/msg/Twist
+    rate_hz: 20
+    watchdog_timeout_ms: 500
+
+  rover_mode:
+    name: /rover/mode_cmd
+    type: std_msgs/msg/UInt8
+    description: "0=MANUAL, 1=HIGH_SPEED_SCURVE, 2=SEMI_AUTO_ASSIST, 3=ROS2_NAV, 4=BENCH_TEST, 255=ESTOP"
+
+  rover_tuning:
+    name: /rover/tuning_json
+    type: std_msgs/msg/String
+    description: "JSON runtime tuning: max_pwm_pct, left_trim_pct, right_trim_pct, scurve_kp, use_magnetometer, tof_pitch_deg"
+
+  semi_auto_throttle:
+    name: /rover/semi_auto_cmd
+    type: geometry_msgs/msg/Twist
+    description: "Forward throttle + optional steer bias for MODE_SEMI_AUTO_ASSIST (Eyes-Closed mode)"
+
+services:
+  return_home:
+    name: /return_home
+    type: std_srvs/srv/Trigger
+    description: "Sends Nav2 / internal goal to return rover cleanly to origin (x=0.0, y=0.0, yaw=0.0)"
+
+  trigger_360_scan:
+    name: /trigger_360_scan
+    type: std_srvs/srv/Trigger
+    description: "Commands stationary 360-degree room mapping sweep and resumes previous mode on completion"
+
+  emergency_stop:
+    name: /rover/estop
+    type: std_srvs/srv/SetBool
+    description: "Immediate hardware & software motor latch stop (data=true engages E-STOP, false clears)"
+
+actions:
+  navigate_to_pose:
+    name: /navigate_to_pose
+    type: nav2_msgs/action/NavigateToPose

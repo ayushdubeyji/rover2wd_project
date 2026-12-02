@@ -1,0 +1,48 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+  <defs>
+    <linearGradient id="bgGrad" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#0B1221"/>
+      <stop offset="100%" stop-color="#132238"/>
+    </linearGradient>
+    <linearGradient id="tofBeam" x1="0.5" y1="1" x2="0.5" y2="0">
+      <stop offset="0%" stop-color="#06B6D4" stop-opacity="0.65"/>
+      <stop offset="100%" stop-color="#10B981" stop-opacity="0.04"/>
+    </linearGradient>
+    <linearGradient id="chassisGrad" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#1E293B"/>
+      <stop offset="100%" stop-color="#0F172A"/>
+    </linearGradient>
+  </defs>
+
+  <rect x="8" y="8" width="240" height="240" rx="52" fill="url(#bgGrad)" stroke="#1E3A5F" stroke-width="4"/>
+
+  <polygon points="128,84 64,20 192,20" fill="url(#tofBeam)"/>
+  <path d="M 78 34 Q 128 18 178 34" fill="none" stroke="#22D3EE" stroke-width="2.5" stroke-dasharray="6 5" opacity="0.8"/>
+  <path d="M 94 52 Q 128 40 162 52" fill="none" stroke="#10B981" stroke-width="2.5" opacity="0.85"/>
+
+  <rect x="44" y="100" width="28" height="76" rx="10" fill="#090D16" stroke="#38BDF8" stroke-width="3"/>
+  <line x1="48" y1="116" x2="68" y2="116" stroke="#334155" stroke-width="3"/>
+  <line x1="48" y1="132" x2="68" y2="132" stroke="#334155" stroke-width="3"/>
+  <line x1="48" y1="148" x2="68" y2="148" stroke="#334155" stroke-width="3"/>
+  <line x1="48" y1="164" x2="68" y2="164" stroke="#334155" stroke-width="3"/>
+
+  <rect x="184" y="100" width="28" height="76" rx="10" fill="#090D16" stroke="#38BDF8" stroke-width="3"/>
+  <line x1="188" y1="116" x2="208" y2="116" stroke="#334155" stroke-width="3"/>
+  <line x1="188" y1="132" x2="208" y2="132" stroke="#334155" stroke-width="3"/>
+  <line x1="188" y1="148" x2="208" y2="148" stroke="#334155" stroke-width="3"/>
+  <line x1="188" y1="164" x2="208" y2="164" stroke="#334155" stroke-width="3"/>
+
+  <line x1="72" y1="138" x2="184" y2="138" stroke="#64748B" stroke-width="6"/>
+
+  <path d="M 88 76 L 168 76 L 180 104 L 176 196 C 176 210 162 220 148 220 L 108 220 C 94 220 80 210 80 196 L 76 104 Z"
+        fill="url(#chassisGrad)" stroke="#38BDF8" stroke-width="4"/>
+
+  <rect x="104" y="68" width="48" height="16" rx="5" fill="#06B6D4" stroke="#E0F2FE" stroke-width="2"/>
+  <circle cx="116" cy="76" r="3.5" fill="#0F172A"/>
+  <circle cx="140" cy="76" r="3.5" fill="#0F172A"/>
+
+  <polygon points="128,98 148,130 135,130 135,162 121,162 121,130 108,130" fill="#10B981"/>
+
+  <circle cx="128" cy="196" r="12" fill="#0F172A" stroke="#94A3B8" stroke-width="3"/>
+  <circle cx="128" cy="196" r="4" fill="#38BDF8"/>
+</svg>

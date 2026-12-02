@@ -1,0 +1,880 @@
+from __future__ import annotations
+
+import heapq
+import math
+from typing import Sequence
+
+import numpy as np
+
+try:
+    from scipy.ndimage import binary_dilation
+    _SCIPY_NDIMAGE_OK = True
+except ImportError:
+    binary_dilation = None
+    _SCIPY_NDIMAGE_OK = False
+
+from .protocol_codec import (
+    AUX_SENS_CLIFF_REAR,
+    AUX_SENS_L0X_REAR,
+    AUX_SENS_US_FRONT,
+    AUX_SENS_US_REAR,
+)
+
+
+def wrap_angle_pi(angle_rad: float) -> float:
+    return math.atan2(math.sin(angle_rad), math.cos(angle_rad))
+
+
+class PoseEkfSE2:
+    def __init__(
+        self,
+        x: float = 0.0,
+        y: float = 0.0,
+        yaw: float = 0.0,
+        q_xy: float = 0.002,
+        q_yaw: float = 0.004,
+        r_odom_xy: float = 0.015,
+        r_odom_yaw: float = 0.050,
+        r_imu_yaw: float = 0.006,
+    ) -> None:
+        self.x = float(x)
+        self.y = float(y)
+        self.yaw = wrap_angle_pi(float(yaw))
+        self.q_xy = float(q_xy)
+        self.q_yaw = float(q_yaw)
+        self.r_odom_xy = float(r_odom_xy)
+        self.r_odom_yaw = float(r_odom_yaw)
+        self.r_imu_yaw = float(r_imu_yaw)
+        self.p00 = 0.01
+        self.p01 = 0.0
+        self.p02 = 0.0
+        self.p10 = 0.0
+        self.p11 = 0.01
+        self.p12 = 0.0
+        self.p20 = 0.0
+        self.p21 = 0.0
+        self.p22 = 0.01
+        self._imu_yaw_offset: float | None = None
+        self._prev_imu_yaw: float | None = None
+        self._prev_odom_xy: tuple[float, float] | None = None
+
+    def reset(self, x: float = 0.0, y: float = 0.0, yaw: float = 0.0) -> None:
+        self.x = float(x)
+        self.y = float(y)
+        self.yaw = wrap_angle_pi(float(yaw))
+        self.p00 = 0.01
+        self.p01 = 0.0
+        self.p02 = 0.0
+        self.p10 = 0.0
+        self.p11 = 0.01
+        self.p12 = 0.0
+        self.p20 = 0.0
+        self.p21 = 0.0
+        self.p22 = 0.01
+        self._imu_yaw_offset = None
+        self._prev_imu_yaw = None
+        self._prev_odom_xy = None
+
+    @property
+    def pose(self) -> tuple[float, float, float]:
+        return (self.x, self.y, self.yaw)
+
+    @property
+    def covariance_3x3(self) -> tuple[tuple[float, float, float], ...]:
+        return (
+            (self.p00, self.p01, self.p02),
+            (self.p10, self.p11, self.p12),
+            (self.p20, self.p21, self.p22),
+        )
+
+    def predict(self, linear_vel_mps: float, angular_vel_radps: float, dt: float) -> tuple[float, float, float]:
+        if dt <= 0.0:
+            return self.pose
+        dt = min(float(dt), 0.5)
+        ds = float(linear_vel_mps) * dt
+        dtheta = float(angular_vel_radps) * dt
+        mid_yaw = self.yaw + 0.5 * dtheta
+        cos_m = math.cos(mid_yaw)
+        sin_m = math.sin(mid_yaw)
+
+        self.x += ds * cos_m
+        self.y += ds * sin_m
+        self.yaw = wrap_angle_pi(self.yaw + dtheta)
+
+        f02 = -ds * sin_m
+        f12 = ds * cos_m
+
+        a00 = self.p00 + f02 * self.p20
+        a01 = self.p01 + f02 * self.p21
+        a02 = self.p02 + f02 * self.p22
+        a10 = self.p10 + f12 * self.p20
+        a11 = self.p11 + f12 * self.p21
+        a12 = self.p12 + f12 * self.p22
+        a20 = self.p20
+        a21 = self.p21
+        a22 = self.p22
+
+        q_pos = self.q_xy * dt
+        q_ang = self.q_yaw * dt
+
+        self.p00 = a00 + a02 * f02 + q_pos
+        self.p01 = a01 + a02 * f12
+        self.p02 = a02
+        self.p10 = a10 + a12 * f02
+        self.p11 = a11 + a12 * f12 + q_pos
+        self.p12 = a12
+        self.p20 = a20 + a22 * f02
+        self.p21 = a21 + a22 * f12
+        self.p22 = a22 + q_ang
+        return self.pose
+
+    def update_yaw(self, measured_yaw_rad: float, r_yaw: float | None = None) -> tuple[float, float, float]:
+        r = self.r_imu_yaw if r_yaw is None else float(r_yaw)
+        innov = wrap_angle_pi(float(measured_yaw_rad) - self.yaw)
+        s = self.p22 + r
+        if s <= 1e-12:
+            return self.pose
+        k0 = self.p02 / s
+        k1 = self.p12 / s
+        k2 = self.p22 / s
+
+        self.x += k0 * innov
+        self.y += k1 * innov
+        self.yaw = wrap_angle_pi(self.yaw + k2 * innov)
+
+        p20, p21, p22 = self.p20, self.p21, self.p22
+        self.p00 -= k0 * p20
+        self.p01 -= k0 * p21
+        self.p02 -= k0 * p22
+        self.p10 -= k1 * p20
+        self.p11 -= k1 * p21
+        self.p12 -= k1 * p22
+        self.p20 -= k2 * p20
+        self.p21 -= k2 * p21
+        self.p22 -= k2 * p22
+        return self.pose
+
+    def update_odom_xy(self, meas_x: float, meas_y: float, r_xy: float | None = None) -> tuple[float, float, float]:
+        r = self.r_odom_xy if r_xy is None else float(r_xy)
+        innov_x = float(meas_x) - self.x
+        s_x = self.p00 + r
+        if s_x > 1e-12:
+            k0 = self.p00 / s_x
+            k1 = self.p10 / s_x
+            k2 = self.p20 / s_x
+            self.x += k0 * innov_x
+            self.y += k1 * innov_x
+            self.yaw = wrap_angle_pi(self.yaw + k2 * innov_x)
+            p00, p01, p02 = self.p00, self.p01, self.p02
+            self.p00 -= k0 * p00
+            self.p01 -= k0 * p01
+            self.p02 -= k0 * p02
+            self.p10 -= k1 * p00
+            self.p11 -= k1 * p01
+            self.p12 -= k1 * p02
+            self.p20 -= k2 * p00
+            self.p21 -= k2 * p01
+            self.p22 -= k2 * p02
+
+        innov_y = float(meas_y) - self.y
+        s_y = self.p11 + r
+        if s_y > 1e-12:
+            k0 = self.p01 / s_y
+            k1 = self.p11 / s_y
+            k2 = self.p21 / s_y
+            self.x += k0 * innov_y
+            self.y += k1 * innov_y
+            self.yaw = wrap_angle_pi(self.yaw + k2 * innov_y)
+            p10, p11, p12 = self.p10, self.p11, self.p12
+            self.p00 -= k0 * p10
+            self.p01 -= k0 * p11
+            self.p02 -= k0 * p12
+            self.p10 -= k1 * p10
+            self.p11 -= k1 * p11
+            self.p12 -= k1 * p12
+            self.p20 -= k2 * p10
+            self.p21 -= k2 * p11
+            self.p22 -= k2 * p12
+        return self.pose
+
+    def step(
+        self,
+        dt: float,
+        wheel_linear_vel_mps: float,
+        wheel_angular_vel_radps: float,
+        imu_gyro_z_radps: float,
+        imu_yaw_rad: float | None = None,
+        odom_x_m: float | None = None,
+        odom_y_m: float | None = None,
+        odom_yaw_rad: float | None = None,
+    ) -> tuple[float, float, float]:
+        has_odom_xy = (odom_x_m is not None) and (odom_y_m is not None)
+        if has_odom_xy:
+            ox = float(odom_x_m)
+            oy = float(odom_y_m)
+            if self._prev_odom_xy is not None:
+                jump = math.hypot(ox - self._prev_odom_xy[0], oy - self._prev_odom_xy[1])
+                if jump > 0.35 and math.hypot(ox, oy) < 0.08:
+                    init_yaw = float(odom_yaw_rad) if odom_yaw_rad is not None else 0.0
+                    self.reset(ox, oy, init_yaw)
+            elif (
+                abs(self.x) < 1e-6
+                and abs(self.y) < 1e-6
+                and abs(self.yaw) < 1e-6
+                and math.hypot(ox, oy) > 0.05
+                and odom_yaw_rad is not None
+            ):
+                self.reset(ox, oy, float(odom_yaw_rad))
+            self._prev_odom_xy = (ox, oy)
+
+        blended_omega = 0.25 * float(wheel_angular_vel_radps) + 0.75 * float(imu_gyro_z_radps)
+        self.predict(wheel_linear_vel_mps, blended_omega, dt)
+
+        aligned_yaw: float | None = None
+        if imu_yaw_rad is not None:
+            raw_imu_yaw = float(imu_yaw_rad)
+            if has_odom_xy or odom_yaw_rad is not None:
+                if self._imu_yaw_offset is None:
+                    ref_yaw = float(odom_yaw_rad) if odom_yaw_rad is not None else self.yaw
+                    self._imu_yaw_offset = wrap_angle_pi(raw_imu_yaw - ref_yaw)
+                elif self._prev_imu_yaw is not None:
+                    expected_d = float(imu_gyro_z_radps) * max(0.0, min(float(dt), 0.5))
+                    actual_d = wrap_angle_pi(raw_imu_yaw - self._prev_imu_yaw)
+                    step_jump = wrap_angle_pi(actual_d - expected_d)
+                    if abs(step_jump) > 0.35:
+                        self._imu_yaw_offset = wrap_angle_pi(self._imu_yaw_offset + step_jump)
+                self._prev_imu_yaw = raw_imu_yaw
+                aligned_yaw = wrap_angle_pi(raw_imu_yaw - self._imu_yaw_offset)
+            else:
+                self._prev_imu_yaw = raw_imu_yaw
+                aligned_yaw = wrap_angle_pi(raw_imu_yaw)
+        elif odom_yaw_rad is not None:
+            aligned_yaw = wrap_angle_pi(float(odom_yaw_rad))
+
+        if has_odom_xy:
+            self.update_odom_xy(float(odom_x_m), float(odom_y_m))
+        if aligned_yaw is not None:
+            self.update_yaw(aligned_yaw)
+        return self.pose
+
+
+def bresenham_line(x0: int, y0: int, x1: int, y1: int) -> list[tuple[int, int]]:
+    cells: list[tuple[int, int]] = []
+    dx = abs(x1 - x0)
+    dy = -abs(y1 - y0)
+    sx = 1 if x0 < x1 else -1
+    sy = 1 if y0 < y1 else -1
+    err = dx + dy
+    cx, cy = x0, y0
+    while True:
+        cells.append((cx, cy))
+        if cx == x1 and cy == y1:
+            break
+        e2 = 2 * err
+        if e2 >= dy:
+            err += dy
+            cx += sx
+        if e2 <= dx:
+            err += dx
+            cy += sy
+    return cells
+
+
+class FallbackOccupancyMapper:
+    def __init__(
+        self,
+        resolution_m: float = 0.04,
+        width_cells: int = 200,
+        height_cells: int = 200,
+        origin_x_m: float = -4.0,
+        origin_y_m: float = -4.0,
+        log_odds_hit: float = 0.85,
+        log_odds_miss: float = -0.35,
+        log_odds_min: float = -4.0,
+        log_odds_max: float = 4.0,
+        max_dim_cells: int = 600,
+    ) -> None:
+        self.resolution_m = float(resolution_m)
+        self._init_width_cells = int(width_cells)
+        self._init_height_cells = int(height_cells)
+        self._init_origin_x_m = float(origin_x_m)
+        self._init_origin_y_m = float(origin_y_m)
+        self.width_cells = self._init_width_cells
+        self.height_cells = self._init_height_cells
+        self.origin_x_m = self._init_origin_x_m
+        self.origin_y_m = self._init_origin_y_m
+        self.log_odds_hit = float(log_odds_hit)
+        self.log_odds_miss = float(log_odds_miss)
+        self.log_odds_min = float(log_odds_min)
+        self.log_odds_max = float(log_odds_max)
+        self.max_dim_cells = max(self._init_width_cells, self._init_height_cells, int(max_dim_cells))
+
+        self._log_odds = np.zeros((self.height_cells, self.width_cells), dtype=np.float32)
+        self._observed = np.zeros((self.height_cells, self.width_cells), dtype=bool)
+        self._inflation_cache_key: tuple[int, float, int] | None = None
+        self._inflation_cache_mask: np.ndarray | None = None
+        self._version = 0
+
+    def reset(self) -> None:
+        self.width_cells = self._init_width_cells
+        self.height_cells = self._init_height_cells
+        self.origin_x_m = self._init_origin_x_m
+        self.origin_y_m = self._init_origin_y_m
+        self._log_odds = np.zeros((self.height_cells, self.width_cells), dtype=np.float32)
+        self._observed = np.zeros((self.height_cells, self.width_cells), dtype=bool)
+        self._inflation_cache_key = None
+        self._inflation_cache_mask = None
+        self._version += 1
+
+    def in_bounds(self, gx: int, gy: int) -> bool:
+        return 0 <= gx < self.width_cells and 0 <= gy < self.height_cells
+
+    def world_to_grid(self, wx: float, wy: float) -> tuple[int, int]:
+        gx = int(math.floor((wx - self.origin_x_m) / self.resolution_m))
+        gy = int(math.floor((wy - self.origin_y_m) / self.resolution_m))
+        return (gx, gy)
+
+    def grid_to_world(self, gx: int, gy: int) -> tuple[float, float]:
+        wx = self.origin_x_m + (gx + 0.5) * self.resolution_m
+        wy = self.origin_y_m + (gy + 0.5) * self.resolution_m
+        return (wx, wy)
+
+    def ensure_world_bounds(self, min_wx: float, min_wy: float, max_wx: float, max_wy: float, pad_cells: int = 50) -> None:
+        gx_min, gy_min = self.world_to_grid(min_wx, min_wy)
+        gx_max, gy_max = self.world_to_grid(max_wx, max_wy)
+        add_left = max(0, -gx_min)
+        add_right = max(0, gx_max - self.width_cells + 1)
+        add_bottom = max(0, -gy_min)
+        add_top = max(0, gy_max - self.height_cells + 1)
+        if add_left == 0 and add_right == 0 and add_bottom == 0 and add_top == 0:
+            return
+
+        if add_left > 0:
+            add_left = max(add_left, pad_cells)
+        if add_right > 0:
+            add_right = max(add_right, pad_cells)
+        if add_bottom > 0:
+            add_bottom = max(add_bottom, pad_cells)
+        if add_top > 0:
+            add_top = max(add_top, pad_cells)
+
+        rem_w = max(0, self.max_dim_cells - self.width_cells)
+        if add_left + add_right > rem_w:
+            scale = rem_w / max(1, add_left + add_right)
+            add_left = int(math.floor(add_left * scale))
+            add_right = max(0, rem_w - add_left)
+        rem_h = max(0, self.max_dim_cells - self.height_cells)
+        if add_bottom + add_top > rem_h:
+            scale = rem_h / max(1, add_bottom + add_top)
+            add_bottom = int(math.floor(add_bottom * scale))
+            add_top = max(0, rem_h - add_bottom)
+        if add_left == 0 and add_right == 0 and add_bottom == 0 and add_top == 0:
+            return
+
+        new_w = self.width_cells + add_left + add_right
+        new_h = self.height_cells + add_bottom + add_top
+        new_lo = np.zeros((new_h, new_w), dtype=np.float32)
+        new_obs = np.zeros((new_h, new_w), dtype=bool)
+        new_lo[add_bottom : add_bottom + self.height_cells, add_left : add_left + self.width_cells] = self._log_odds
+        new_obs[add_bottom : add_bottom + self.height_cells, add_left : add_left + self.width_cells] = self._observed
+
+        self._log_odds = new_lo
+        self._observed = new_obs
+        self.width_cells = new_w
+        self.height_cells = new_h
+        self.origin_x_m -= add_left * self.resolution_m
+        self.origin_y_m -= add_bottom * self.resolution_m
+        self._inflation_cache_key = None
+        self._version += 1
+
+    def _add_log_odds(self, gx: int, gy: int, delta: float) -> None:
+        if not self.in_bounds(gx, gy):
+            return
+        val = float(self._log_odds[gy, gx]) + delta
+        if val < self.log_odds_min:
+            val = self.log_odds_min
+        elif val > self.log_odds_max:
+            val = self.log_odds_max
+        self._log_odds[gy, gx] = val
+        self._observed[gy, gx] = True
+
+    def integrate_scan(
+        self,
+        pose_x_m: float,
+        pose_y_m: float,
+        pose_yaw_rad: float,
+        ranges: Sequence[float],
+        angle_min_rad: float,
+        angle_increment_rad: float,
+        range_min_m: float = 0.03,
+        range_max_m: float = 4.00,
+        sensor_offset_x_m: float = 0.050,
+        sensor_offset_y_m: float = 0.000,
+    ) -> None:
+        cos_yaw = math.cos(pose_yaw_rad)
+        sin_yaw = math.sin(pose_yaw_rad)
+        sx = pose_x_m + sensor_offset_x_m * cos_yaw - sensor_offset_y_m * sin_yaw
+        sy = pose_y_m + sensor_offset_x_m * sin_yaw + sensor_offset_y_m * cos_yaw
+        edge_margin = 0.55
+        if (
+            sx < self.origin_x_m + edge_margin
+            or sx > self.origin_x_m + self.width_cells * self.resolution_m - edge_margin
+            or sy < self.origin_y_m + edge_margin
+            or sy > self.origin_y_m + self.height_cells * self.resolution_m - edge_margin
+        ):
+            self.ensure_world_bounds(sx - edge_margin, sy - edge_margin, sx + edge_margin, sy + edge_margin)
+
+        gx0, gy0 = self.world_to_grid(sx, sy)
+        if not self.in_bounds(gx0, gy0):
+            return
+
+        free_clear_cap_m = min(range_max_m, 3.60)
+        changed = False
+
+        for idx, raw_r in enumerate(ranges):
+            if math.isnan(raw_r):
+                continue
+            beam_yaw = pose_yaw_rad + angle_min_rad + idx * angle_increment_rad
+            is_hit = (not math.isinf(raw_r)) and (range_min_m <= raw_r < range_max_m)
+            if not is_hit and (not math.isinf(raw_r)) and raw_r < range_min_m:
+                continue
+
+            trace_dist = raw_r if is_hit else free_clear_cap_m
+            ex = sx + trace_dist * math.cos(beam_yaw)
+            ey = sy + trace_dist * math.sin(beam_yaw)
+            if is_hit:
+                gx1_chk, gy1_chk = self.world_to_grid(ex, ey)
+                if not self.in_bounds(gx1_chk, gy1_chk):
+                    self.ensure_world_bounds(ex - 0.25, ey - 0.25, ex + 0.25, ey + 0.25)
+                    gx0, gy0 = self.world_to_grid(sx, sy)
+            gx1, gy1 = self.world_to_grid(ex, ey)
+
+            cells = bresenham_line(gx0, gy0, gx1, gy1)
+            if is_hit:
+                for cx, cy in cells[:-1]:
+                    self._add_log_odds(cx, cy, self.log_odds_miss)
+                end_x, end_y = cells[-1]
+                self._add_log_odds(end_x, end_y, self.log_odds_hit)
+            else:
+                for cx, cy in cells:
+                    if not self.in_bounds(cx, cy):
+                        break
+                    self._add_log_odds(cx, cy, self.log_odds_miss)
+            changed = True
+
+        if changed:
+            self._version += 1
+
+    def mark_virtual_obstacle(
+        self,
+        pose_x_m: float,
+        pose_y_m: float,
+        pose_yaw_rad: float,
+        dist_m: float = 0.18,
+        half_width_m: float = 0.08,
+    ) -> None:
+        cos_yaw = math.cos(pose_yaw_rad)
+        sin_yaw = math.sin(pose_yaw_rad)
+        perp_x = -sin_yaw
+        perp_y = cos_yaw
+        cx = pose_x_m + dist_m * cos_yaw
+        cy = pose_y_m + dist_m * sin_yaw
+        self.ensure_world_bounds(cx - 0.25, cy - 0.25, cx + 0.25, cy + 0.25)
+        for lat in (-half_width_m, -0.5 * half_width_m, 0.0, 0.5 * half_width_m, half_width_m):
+            wx = cx + lat * perp_x
+            wy = cy + lat * perp_y
+            gx, gy = self.world_to_grid(wx, wy)
+            self._add_log_odds(gx, gy, self.log_odds_hit * 1.6)
+        self._version += 1
+
+    def _integrate_short_cone(
+        self,
+        pose_x_m: float,
+        pose_y_m: float,
+        cone_yaw_rad: float,
+        range_mm: int,
+        sensor_offset_x_m: float,
+        sensor_offset_y_m: float,
+        pose_yaw_rad: float,
+        max_clear_m: float = 1.40,
+        half_fov_rad: float = 0.20,
+    ) -> None:
+        cos_yaw = math.cos(pose_yaw_rad)
+        sin_yaw = math.sin(pose_yaw_rad)
+        sx = pose_x_m + sensor_offset_x_m * cos_yaw - sensor_offset_y_m * sin_yaw
+        sy = pose_y_m + sensor_offset_x_m * sin_yaw + sensor_offset_y_m * cos_yaw
+        gx0, gy0 = self.world_to_grid(sx, sy)
+        if not self.in_bounds(gx0, gy0):
+            return
+
+        dist_m = float(range_mm) * 0.001
+        is_hit = 0.025 <= dist_m < 2.00
+        if is_hit:
+            beam_offsets = (-half_fov_rad, -0.5 * half_fov_rad, 0.0, 0.5 * half_fov_rad, half_fov_rad)
+            for off in beam_offsets:
+                ang = cone_yaw_rad + off
+                ex = sx + dist_m * math.cos(ang)
+                ey = sy + dist_m * math.sin(ang)
+                gx1_chk, gy1_chk = self.world_to_grid(ex, ey)
+                if not self.in_bounds(gx1_chk, gy1_chk):
+                    self.ensure_world_bounds(ex - 0.2, ey - 0.2, ex + 0.2, ey + 0.2)
+                    gx0, gy0 = self.world_to_grid(sx, sy)
+                gx1, gy1 = self.world_to_grid(ex, ey)
+                cells = bresenham_line(gx0, gy0, gx1, gy1)
+                for cx, cy in cells[:-1]:
+                    self._add_log_odds(cx, cy, 0.65 * self.log_odds_miss)
+                end_x, end_y = cells[-1]
+                hit_gain = self.log_odds_hit if abs(off) < 0.12 else 0.70 * self.log_odds_hit
+                self._add_log_odds(end_x, end_y, hit_gain)
+            self._version += 1
+        elif range_mm >= 2000:
+            for off in (-0.10, 0.0, 0.10):
+                ang = cone_yaw_rad + off
+                ex = sx + max_clear_m * math.cos(ang)
+                ey = sy + max_clear_m * math.sin(ang)
+                gx1, gy1 = self.world_to_grid(ex, ey)
+                cells = bresenham_line(gx0, gy0, gx1, gy1)
+                for cx, cy in cells:
+                    if not self.in_bounds(cx, cy):
+                        break
+                    self._add_log_odds(cx, cy, 0.60 * self.log_odds_miss)
+            self._version += 1
+
+    def integrate_rear_range(
+        self,
+        pose_x_m: float,
+        pose_y_m: float,
+        pose_yaw_rad: float,
+        rear_mm: int,
+        sensor_mask: int,
+        cliff_mask: int = 0,
+        sensor_offset_x_m: float = -0.065,
+        sensor_offset_y_m: float = 0.0,
+        max_clear_m: float = 1.40,
+        half_fov_rad: float = 0.20,
+    ) -> None:
+        has_rear = bool(sensor_mask & (AUX_SENS_L0X_REAR | AUX_SENS_US_REAR))
+        has_cliff = bool((sensor_mask & AUX_SENS_CLIFF_REAR) and (cliff_mask & 1))
+        if not has_rear and not has_cliff:
+            return
+
+        rear_yaw = pose_yaw_rad + math.pi
+        if has_cliff:
+            cos_yaw = math.cos(pose_yaw_rad)
+            sin_yaw = math.sin(pose_yaw_rad)
+            sx = pose_x_m + sensor_offset_x_m * cos_yaw - sensor_offset_y_m * sin_yaw
+            sy = pose_y_m + sensor_offset_x_m * sin_yaw + sensor_offset_y_m * cos_yaw
+            for off in (-0.18, 0.0, 0.18):
+                ex = sx + 0.12 * math.cos(rear_yaw + off)
+                ey = sy + 0.12 * math.sin(rear_yaw + off)
+                gx1, gy1 = self.world_to_grid(ex, ey)
+                self._add_log_odds(gx1, gy1, self.log_odds_hit)
+            self._version += 1
+            return
+
+        self._integrate_short_cone(
+            pose_x_m,
+            pose_y_m,
+            rear_yaw,
+            rear_mm,
+            sensor_offset_x_m,
+            sensor_offset_y_m,
+            pose_yaw_rad,
+            max_clear_m=max_clear_m,
+            half_fov_rad=half_fov_rad,
+        )
+
+    def integrate_front_us_range(
+        self,
+        pose_x_m: float,
+        pose_y_m: float,
+        pose_yaw_rad: float,
+        front_us_mm: int,
+        sensor_mask: int,
+        sensor_offset_x_m: float = 0.065,
+        sensor_offset_y_m: float = 0.0,
+        max_clear_m: float = 1.40,
+        half_fov_rad: float = 0.20,
+    ) -> None:
+        if not (sensor_mask & AUX_SENS_US_FRONT):
+            return
+        self._integrate_short_cone(
+            pose_x_m,
+            pose_y_m,
+            pose_yaw_rad,
+            front_us_mm,
+            sensor_offset_x_m,
+            sensor_offset_y_m,
+            pose_yaw_rad,
+            max_clear_m=max_clear_m,
+            half_fov_rad=half_fov_rad,
+        )
+
+    def integrate_ultrasonic_pair(
+        self,
+        pose_x_m: float,
+        pose_y_m: float,
+        pose_yaw_rad: float,
+        front_us_mm: int,
+        rear_mm: int,
+        sensor_mask: int,
+        cliff_mask: int = 0,
+    ) -> None:
+        self.integrate_front_us_range(pose_x_m, pose_y_m, pose_yaw_rad, front_us_mm, sensor_mask)
+        self.integrate_rear_range(pose_x_m, pose_y_m, pose_yaw_rad, rear_mm, sensor_mask, cliff_mask)
+
+    def clear_local_window(self, pose_x_m: float, pose_y_m: float, radius_m: float = 0.45) -> None:
+        gx, gy = self.world_to_grid(pose_x_m, pose_y_m)
+        r_cells = max(1, int(math.ceil(radius_m / self.resolution_m)))
+        x0 = max(0, gx - r_cells)
+        x1 = min(self.width_cells, gx + r_cells + 1)
+        y0 = max(0, gy - r_cells)
+        y1 = min(self.height_cells, gy + r_cells + 1)
+        if x0 >= x1 or y0 >= y1:
+            return
+        yy, xx = np.ogrid[y0:y1, x0:x1]
+        mask = ((xx - gx) ** 2 + (yy - gy) ** 2) <= (r_cells * r_cells)
+        patch = self._log_odds[y0:y1, x0:x1]
+        decay = 0.55 * self.log_odds_hit
+        pos_mask = mask & (patch > 0.0)
+        patch[pos_mask] = np.maximum(0.0, patch[pos_mask] - decay)
+        self._version += 1
+
+    def get_inflated_obstacle_mask(self, inflation_radius_m: float = 0.13, occ_thresh: int = 60) -> np.ndarray:
+        key = (self._version, round(inflation_radius_m, 3), occ_thresh)
+        if self._inflation_cache_key == key and self._inflation_cache_mask is not None:
+            return self._inflation_cache_mask
+
+        lo_thresh = math.log(occ_thresh / max(1.0, 100.0 - occ_thresh))
+        occ = self._observed & (self._log_odds >= lo_thresh)
+        r_cells = max(1, int(round(inflation_radius_m / self.resolution_m)))
+        if not np.any(occ):
+            inflated = occ
+        elif _SCIPY_NDIMAGE_OK and binary_dilation is not None:
+            yy, xx = np.ogrid[-r_cells : r_cells + 1, -r_cells : r_cells + 1]
+            struct_elem = (xx * xx + yy * yy) <= (r_cells * r_cells)
+            inflated = binary_dilation(occ, structure=struct_elem)
+        else:
+            inflated = occ.copy()
+            for dy in range(-r_cells, r_cells + 1):
+                for dx in range(-r_cells, r_cells + 1):
+                    if dx * dx + dy * dy > r_cells * r_cells:
+                        continue
+                    ys_src = slice(max(0, -dy), self.height_cells - max(0, dy))
+                    xs_src = slice(max(0, -dx), self.width_cells - max(0, dx))
+                    ys_dst = slice(max(0, dy), self.height_cells - max(0, -dy))
+                    xs_dst = slice(max(0, dx), self.width_cells - max(0, -dx))
+                    inflated[ys_dst, xs_dst] |= occ[ys_src, xs_src]
+
+        self._inflation_cache_key = key
+        self._inflation_cache_mask = inflated
+        return inflated
+
+    def query_rear_clearance_m(
+        self,
+        pose_x_m: float,
+        pose_y_m: float,
+        pose_yaw_rad: float,
+        max_dist_m: float = 0.65,
+        half_width_m: float = 0.10,
+        occ_thresh: int = 60,
+    ) -> float:
+        lo_thresh = math.log(occ_thresh / max(1.0, 100.0 - occ_thresh))
+        occ = self._observed & (self._log_odds >= lo_thresh)
+        if not np.any(occ):
+            return max_dist_m
+
+        rear_yaw = pose_yaw_rad + math.pi
+        cos_r = math.cos(rear_yaw)
+        sin_r = math.sin(rear_yaw)
+        perp_x = -sin_r
+        perp_y = cos_r
+        step_m = self.resolution_m * 0.75
+        min_hit = max_dist_m
+
+        for lat in (-half_width_m, 0.0, half_width_m):
+            ox = pose_x_m + lat * perp_x
+            oy = pose_y_m + lat * perp_y
+            dist = 0.08
+            while dist <= max_dist_m:
+                wx = ox + dist * cos_r
+                wy = oy + dist * sin_r
+                gx, gy = self.world_to_grid(wx, wy)
+                if self.in_bounds(gx, gy) and occ[gy, gx]:
+                    if dist < min_hit:
+                        min_hit = dist
+                    break
+                dist += step_m
+        return min_hit
+
+    def best_escape_heading_rad(
+        self,
+        pose_x_m: float,
+        pose_y_m: float,
+        preferred_yaw_rad: float | None = None,
+        num_angles: int = 72,
+        max_range_m: float = 2.0,
+        occ_thresh: int = 60,
+    ) -> tuple[float, float]:
+        lo_thresh = math.log(occ_thresh / max(1.0, 100.0 - occ_thresh))
+        occ = self._observed & (self._log_odds >= lo_thresh)
+        best_yaw = preferred_yaw_rad if preferred_yaw_rad is not None else 0.0
+        best_score = -1e9
+        best_clear = 0.0
+        step_m = max(0.03, self.resolution_m)
+
+        for i in range(num_angles):
+            theta = -math.pi + (2.0 * math.pi * i) / num_angles
+            ct = math.cos(theta)
+            st = math.sin(theta)
+            px = -st
+            py = ct
+
+            corridor_clear = max_range_m
+            observed_free_bonus = 0.0
+            for lat in (-0.08, 0.0, 0.08):
+                ox = pose_x_m + lat * px
+                oy = pose_y_m + lat * py
+                d = 0.10
+                while d <= max_range_m:
+                    gx, gy = self.world_to_grid(ox + d * ct, oy + d * st)
+                    if not self.in_bounds(gx, gy):
+                        break
+                    if occ[gy, gx]:
+                        if d < corridor_clear:
+                            corridor_clear = d
+                        break
+                    if abs(lat) < 1e-4 and self._observed[gy, gx] and self._log_odds[gy, gx] < -0.2:
+                        observed_free_bonus += 0.015
+                    d += step_m
+
+            align_bonus = 0.0
+            if preferred_yaw_rad is not None:
+                align_bonus = 0.18 * math.cos(wrap_angle_pi(theta - preferred_yaw_rad))
+            score = corridor_clear + observed_free_bonus + align_bonus
+            if score > best_score:
+                best_score = score
+                best_yaw = theta
+                best_clear = corridor_clear
+
+        return (wrap_angle_pi(best_yaw), best_clear)
+
+    def plan_astar_path(
+        self,
+        start_x_m: float,
+        start_y_m: float,
+        goal_x_m: float,
+        goal_y_m: float,
+        inflation_radius_m: float = 0.13,
+        max_expansions: int = 16000,
+    ) -> list[tuple[float, float]]:
+        self.ensure_world_bounds(
+            min(start_x_m, goal_x_m) - 0.3,
+            min(start_y_m, goal_y_m) - 0.3,
+            max(start_x_m, goal_x_m) + 0.3,
+            max(start_y_m, goal_y_m) + 0.3,
+        )
+        sx, sy = self.world_to_grid(start_x_m, start_y_m)
+        gx, gy = self.world_to_grid(goal_x_m, goal_y_m)
+        sx = max(0, min(self.width_cells - 1, sx))
+        sy = max(0, min(self.height_cells - 1, sy))
+        gx = max(0, min(self.width_cells - 1, gx))
+        gy = max(0, min(self.height_cells - 1, gy))
+        if (sx, sy) == (gx, gy):
+            return [(goal_x_m, goal_y_m)]
+
+        inflated = self.get_inflated_obstacle_mask(inflation_radius_m=inflation_radius_m)
+        raw_occ = self._observed & (self._log_odds >= math.log(60.0 / 40.0))
+        free_known = self._observed & (self._log_odds < -0.15)
+        w = self.width_cells
+        h = self.height_cells
+
+        start_in_infl = bool(inflated[sy, sx])
+        neighbors = (
+            (1, 0, 1.0), (-1, 0, 1.0), (0, 1, 1.0), (0, -1, 1.0),
+            (1, 1, 1.4142), (1, -1, 1.4142), (-1, 1, 1.4142), (-1, -1, 1.4142),
+        )
+        open_heap: list[tuple[float, float, int, int]] = []
+        g_score: dict[tuple[int, int], float] = {(sx, sy): 0.0}
+        came_from: dict[tuple[int, int], tuple[int, int]] = {}
+        h0 = math.hypot(gx - sx, gy - sy)
+        heapq.heappush(open_heap, (h0, 0.0, sx, sy))
+        closed: set[tuple[int, int]] = set()
+        expansions = 0
+        found = False
+
+        while open_heap and expansions < max_expansions:
+            _, cur_g, cx, cy = heapq.heappop(open_heap)
+            if (cx, cy) in closed:
+                continue
+            if (cx, cy) == (gx, gy):
+                found = True
+                break
+            closed.add((cx, cy))
+            expansions += 1
+
+            for dx, dy, step_cost in neighbors:
+                nx = cx + dx
+                ny = cy + dy
+                if not (0 <= nx < w and 0 <= ny < h):
+                    continue
+                if (nx, ny) in closed:
+                    continue
+                if raw_occ[ny, nx]:
+                    continue
+                if inflated[ny, nx]:
+                    if not (start_in_infl and abs(nx - sx) <= 4 and abs(ny - sy) <= 4):
+                        if (nx, ny) != (gx, gy):
+                            continue
+                    cell_mult = 4.0
+                elif free_known[ny, nx]:
+                    cell_mult = 1.0
+                else:
+                    cell_mult = 1.5
+
+                ng = cur_g + step_cost * cell_mult
+                if ng < g_score.get((nx, ny), 1e18):
+                    g_score[(nx, ny)] = ng
+                    came_from[(nx, ny)] = (cx, cy)
+                    f = ng + math.hypot(gx - nx, gy - ny)
+                    heapq.heappush(open_heap, (f, ng, nx, ny))
+
+        if not found:
+            return []
+
+        rev: list[tuple[int, int]] = []
+        cur = (gx, gy)
+        while cur != (sx, sy):
+            rev.append(cur)
+            cur = came_from[cur]
+        rev.reverse()
+        if not rev:
+            return [(goal_x_m, goal_y_m)]
+
+        waypoints: list[tuple[float, float]] = []
+        step_stride = 3
+        for idx in range(0, len(rev), step_stride):
+            waypoints.append(self.grid_to_world(rev[idx][0], rev[idx][1]))
+        waypoints[-1] = (goal_x_m, goal_y_m)
+        return waypoints
+
+    def get_occupancy_grid(self) -> list[int]:
+        out = np.full((self.height_cells, self.width_cells), -1, dtype=np.int16)
+        obs = self._observed
+        if np.any(obs):
+            probs = 1.0 / (1.0 + np.exp(-self._log_odds[obs]))
+            out[obs] = np.clip(np.rint(probs * 100.0), 0, 100).astype(np.int16)
+        return out.ravel().tolist()
+
+    def count_cell_states(self, free_thresh: int = 35, occ_thresh: int = 65) -> tuple[int, int, int]:
+        obs = self._observed
+        total = int(self._log_odds.size)
+        obs_cnt = int(np.count_nonzero(obs))
+        unknown_cnt = total - obs_cnt
+        if obs_cnt == 0:
+            return (unknown_cnt, 0, 0)
+        probs = 1.0 / (1.0 + np.exp(-self._log_odds[obs]))
+        occ_vals = np.rint(probs * 100.0)
+        free_cnt = int(np.count_nonzero(occ_vals <= free_thresh))
+        occ_cnt = int(np.count_nonzero(occ_vals >= occ_thresh))
+        return (unknown_cnt, free_cnt, occ_cnt)

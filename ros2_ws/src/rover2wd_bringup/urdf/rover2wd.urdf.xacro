@@ -1,0 +1,188 @@
+<?xml version="1.0"?>
+<robot xmlns:xacro="http://www.ros.org/wiki/xacro" name="rover2wd">
+
+  <xacro:property name="chassis_length" value="0.130"/>
+  <xacro:property name="chassis_width" value="0.104"/>
+  <xacro:property name="chassis_height" value="0.040"/>
+  <xacro:property name="chassis_deck_z" value="0.060"/>
+  <xacro:property name="outer_width" value="0.1602"/>
+  <xacro:property name="wheel_diameter" value="0.065"/>
+  <xacro:property name="wheel_radius" value="0.0325"/>
+  <xacro:property name="wheel_width" value="0.0245"/>
+  <xacro:property name="wheel_separation" value="0.136"/>
+  <xacro:property name="caster_x" value="0.050"/>
+  <xacro:property name="caster_radius" value="0.015"/>
+  <xacro:property name="tof_x" value="0.050"/>
+  <xacro:property name="tof_y" value="0.000"/>
+  <xacro:property name="tof_z" value="0.155"/>
+  <xacro:arg name="tof_pitch_rad" default="0.0"/>
+  <xacro:property name="imu_x" value="0.000"/>
+  <xacro:property name="imu_y" value="0.000"/>
+  <xacro:property name="imu_z" value="0.065"/>
+
+  <material name="chassis_slate">
+    <color rgba="0.18 0.22 0.28 1.0"/>
+  </material>
+  <material name="wheel_rubber">
+    <color rgba="0.12 0.12 0.12 1.0"/>
+  </material>
+  <material name="caster_steel">
+    <color rgba="0.65 0.68 0.72 1.0"/>
+  </material>
+  <material name="sensor_blue">
+    <color rgba="0.10 0.55 0.90 1.0"/>
+  </material>
+
+  <link name="base_link">
+    <visual name="chassis_visual">
+      <origin xyz="0.0 0.0 ${chassis_deck_z - 0.5 * chassis_height}" rpy="0.0 0.0 0.0"/>
+      <geometry>
+        <box size="${chassis_length} ${chassis_width} ${chassis_height}"/>
+      </geometry>
+      <material name="chassis_slate"/>
+    </visual>
+    <visual name="tof_mast_visual">
+      <origin xyz="${tof_x} 0.0 0.1075" rpy="0.0 0.0 0.0"/>
+      <geometry>
+        <cylinder radius="0.005" length="0.095"/>
+      </geometry>
+      <material name="chassis_slate"/>
+    </visual>
+    <collision name="chassis_collision">
+      <origin xyz="0.0 0.0 ${chassis_deck_z - 0.5 * chassis_height}" rpy="0.0 0.0 0.0"/>
+      <geometry>
+        <box size="${chassis_length} ${chassis_width} ${chassis_height}"/>
+      </geometry>
+    </collision>
+    <inertial>
+      <origin xyz="-0.008 0.0 0.042" rpy="0.0 0.0 0.0"/>
+      <mass value="0.420"/>
+      <inertia ixx="0.00052" ixy="0.0" ixz="0.0" iyy="0.00071" iyz="0.0" izz="0.00098"/>
+    </inertial>
+  </link>
+
+  <xacro:macro name="drive_wheel" params="prefix y_sign">
+    <link name="${prefix}_wheel_link">
+      <visual>
+        <origin xyz="0.0 ${-y_sign * 0.5 * (wheel_separation + wheel_width - outer_width)} 0.0" rpy="-1.57079632679 0.0 0.0"/>
+        <geometry>
+          <cylinder radius="${wheel_radius}" length="${wheel_width}"/>
+        </geometry>
+        <material name="wheel_rubber"/>
+      </visual>
+      <collision>
+        <origin xyz="0.0 ${-y_sign * 0.5 * (wheel_separation + wheel_width - outer_width)} 0.0" rpy="-1.57079632679 0.0 0.0"/>
+        <geometry>
+          <cylinder radius="${wheel_radius}" length="${wheel_width}"/>
+        </geometry>
+      </collision>
+      <inertial>
+        <origin xyz="0.0 0.0 0.0" rpy="-1.57079632679 0.0 0.0"/>
+        <mass value="0.035"/>
+        <inertia ixx="0.000011" ixy="0.0" ixz="0.0" iyy="0.000011" iyz="0.0" izz="0.000018"/>
+      </inertial>
+    </link>
+
+    <joint name="${prefix}_wheel_joint" type="continuous">
+      <parent link="base_link"/>
+      <child link="${prefix}_wheel_link"/>
+      <origin xyz="0.0 ${y_sign * 0.5 * wheel_separation} ${wheel_radius}" rpy="0.0 0.0 0.0"/>
+      <axis xyz="0.0 1.0 0.0"/>
+    </joint>
+  </xacro:macro>
+
+  <xacro:drive_wheel prefix="left" y_sign="1.0"/>
+  <xacro:drive_wheel prefix="right" y_sign="-1.0"/>
+
+  <link name="caster_link">
+    <visual>
+      <origin xyz="0.0 0.0 0.0" rpy="0.0 0.0 0.0"/>
+      <geometry>
+        <sphere radius="${caster_radius}"/>
+      </geometry>
+      <material name="caster_steel"/>
+    </visual>
+    <collision>
+      <origin xyz="0.0 0.0 0.0" rpy="0.0 0.0 0.0"/>
+      <geometry>
+        <sphere radius="${caster_radius}"/>
+      </geometry>
+    </collision>
+    <inertial>
+      <origin xyz="0.0 0.0 0.0" rpy="0.0 0.0 0.0"/>
+      <mass value="0.025"/>
+      <inertia ixx="0.000002" ixy="0.0" ixz="0.0" iyy="0.000002" iyz="0.0" izz="0.000002"/>
+    </inertial>
+  </link>
+
+  <joint name="caster_joint" type="fixed">
+    <parent link="base_link"/>
+    <child link="caster_link"/>
+    <origin xyz="${caster_x} 0.0 ${caster_radius}" rpy="0.0 0.0 0.0"/>
+  </joint>
+
+  <link name="tof_link">
+    <visual>
+      <origin xyz="0.0 0.0 0.0" rpy="0.0 0.0 0.0"/>
+      <geometry>
+        <box size="0.012 0.025 0.018"/>
+      </geometry>
+      <material name="sensor_blue"/>
+    </visual>
+  </link>
+
+  <joint name="tof_joint" type="fixed">
+    <parent link="base_link"/>
+    <child link="tof_link"/>
+    <origin xyz="${tof_x} ${tof_y} ${tof_z}" rpy="0.0 $(arg tof_pitch_rad) 0.0"/>
+  </joint>
+
+  <link name="imu_link">
+    <visual>
+      <origin xyz="0.0 0.0 0.0" rpy="0.0 0.0 0.0"/>
+      <geometry>
+        <box size="0.020 0.016 0.004"/>
+      </geometry>
+      <material name="sensor_blue"/>
+    </visual>
+  </link>
+
+  <joint name="imu_joint" type="fixed">
+    <parent link="base_link"/>
+    <child link="imu_link"/>
+    <origin xyz="${imu_x} ${imu_y} ${imu_z}" rpy="0.0 0.0 0.0"/>
+  </joint>
+
+  <link name="front_ultrasonic_link">
+    <visual>
+      <origin xyz="0.0 0.0 0.0" rpy="0.0 0.0 0.0"/>
+      <geometry>
+        <box size="0.014 0.044 0.020"/>
+      </geometry>
+      <material name="sensor_blue"/>
+    </visual>
+  </link>
+
+  <joint name="front_ultrasonic_joint" type="fixed">
+    <parent link="base_link"/>
+    <child link="front_ultrasonic_link"/>
+    <origin xyz="0.065 0.0 0.075" rpy="0.0 0.0 0.0"/>
+  </joint>
+
+  <link name="rear_ultrasonic_link">
+    <visual>
+      <origin xyz="0.0 0.0 0.0" rpy="0.0 0.0 0.0"/>
+      <geometry>
+        <box size="0.014 0.044 0.020"/>
+      </geometry>
+      <material name="sensor_blue"/>
+    </visual>
+  </link>
+
+  <joint name="rear_ultrasonic_joint" type="fixed">
+    <parent link="base_link"/>
+    <child link="rear_ultrasonic_link"/>
+    <origin xyz="-0.065 0.0 0.075" rpy="0.0 0.0 3.14159265"/>
+  </joint>
+
+</robot>

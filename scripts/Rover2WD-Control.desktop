@@ -1,0 +1,10 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=Rover2WD Control
+Comment=Launch Rover2WD ROS 2 & WebSocket Control Station
+Exec=/home/ayush/rover2wd_project/scripts/launch_rover_station.sh
+Icon=/home/ayush/rover2wd_project/dashboard/assets/rover_icon.png
+Terminal=true
+Categories=Development;Robotics;Science;
+StartupNotify=true

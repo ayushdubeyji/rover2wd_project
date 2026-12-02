@@ -1,0 +1,295 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="color-scheme" content="light">
+  <title>Rover2WD Control Station</title>
+  <link rel="icon" type="image/svg+xml" href="/assets/rover_icon.svg">
+  <link rel="alternate icon" href="/favicon.ico">
+  <link rel="stylesheet" href="/static/styles.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand-group">
+      <img src="/assets/rover_icon.svg" alt="Rover2WD icon" class="brand-icon" width="38" height="38">
+      <div>
+        <h1 class="brand-title">Rover2WD Control Station</h1>
+        <div class="status-strip">
+          <span id="connBadge" class="pill pill-offline">DISCONNECTED</span>
+          <span id="runtimeBadge" class="pill pill-neutral">RUNTIME: --</span>
+          <span id="wifiBadge" class="pill pill-neutral">CH --</span>
+          <span id="espnowBadge" class="pill pill-neutral">ESP-NOW: --</span>
+          <span id="batteryBadge" class="pill pill-ok">-- V</span>
+        </div>
+      </div>
+    </div>
+
+    <nav class="mode-bar" aria-label="Drive Mode Selector">
+      <button type="button" class="mode-btn active" data-mode="0">Manual</button>
+      <button type="button" class="mode-btn" data-mode="1">High-Speed S-Curve</button>
+      <button type="button" class="mode-btn" data-mode="2">Semi-Auto (Eyes-Closed)</button>
+      <button type="button" class="mode-btn" data-mode="3">ROS 2 Auto-Nav</button>
+      <button type="button" class="mode-btn" data-mode="5">Table Guard</button>
+    </nav>
+
+    <div class="safety-group">
+      <div class="runtime-switch" aria-label="Runtime Source Switcher">
+        <select id="runtimeModeSelect" aria-label="Runtime Mode">
+          <option value="sim">SIMULATOR</option>
+          <option value="live">LIVE UDP</option>
+          <option value="serial">COM SERIAL</option>
+        </select>
+        <input type="text" id="liveHostInput" value="rover2wd.local" placeholder="rover2wd.local" aria-label="Rover Host or IP">
+        <select id="serialPortSelect" class="hidden" aria-label="Serial COM Port">
+          <option value="auto">AUTO (COM)</option>
+        </select>
+        <button type="button" id="applyRuntimeBtn" class="ghost-btn">Switch</button>
+      </div>
+      <button type="button" id="drawerToggleBtn" class="secondary-btn" aria-expanded="true" aria-controls="tuningDrawer">
+        Tuning &amp; OTA
+      </button>
+      <button type="button" id="estopBtn" class="estop-btn" title="Shortcut: Spacebar">
+        E-STOP [SPACE]
+      </button>
+    </div>
+  </header>
+
+  <main class="workspace" id="workspaceGrid">
+    <section class="panel map-panel" aria-label="Live 2D Occupancy Map">
+      <div class="panel-header">
+        <div class="panel-title-wrap">
+          <h2>Live 2D Arena Map</h2>
+          <span id="poseHud" class="mono-readout">X: 0.00m | Y: 0.00m | Yaw: 0.0°</span>
+        </div>
+        <div class="map-toolbar">
+          <label class="inline-select-label" for="mapSourceSelect">
+            Map:
+            <select id="mapSourceSelect">
+              <option value="fallback">Fallback (Bresenham)</option>
+              <option value="slam">slam_toolbox (/map)</option>
+            </select>
+          </label>
+          <button type="button" id="scan360Btn" class="action-btn accent">360° Room Scan</button>
+          <button type="button" id="returnHomeBtn" class="action-btn">Return Home</button>
+          <button type="button" id="zeroOdomBtn" class="ghost-btn" title="Zero Odometry &amp; Trail">Zero Odom</button>
+          <button type="button" id="clearMapBtn" class="ghost-btn" title="Clear Persistent 2D Map Memory">Clear Map</button>
+          <button type="button" id="recenterMapBtn" class="ghost-btn" title="Reset Pan &amp; Zoom">Center</button>
+        </div>
+      </div>
+
+      <div class="canvas-shell">
+        <canvas id="mapCanvas" width="760" height="580"></canvas>
+        <div class="map-overlay-bottom">
+          <span id="mapStatsText" class="mono-subtle">Grid: 200x200 @ 4cm | Click map to send Nav Goal</span>
+          <span id="recoveryStateBadge" class="pill pill-hidden">REC: IDLE</span>
+          <span id="navGoalBadge" class="pill pill-hidden">GOAL: --</span>
+        </div>
+      </div>
+    </section>
+
+    <section class="mid-column">
+      <section class="panel tof-panel" aria-label="VL53L5CX Depth Heatmap">
+        <div class="panel-header">
+          <h2>VL53L5CX ToF Depth Matrix</h2>
+          <span id="tofResBadge" class="pill pill-neutral">8x8 mm</span>
+        </div>
+
+        <div class="clearance-cards">
+          <div class="clear-card">
+            <span class="clear-label">LEFT</span>
+            <strong id="clearLeftVal" class="clear-value">-- mm</strong>
+          </div>
+          <div class="clear-card center">
+            <span class="clear-label">CENTER MIN</span>
+            <strong id="clearCenterVal" class="clear-value">-- mm</strong>
+          </div>
+          <div class="clear-card">
+            <span class="clear-label">RIGHT</span>
+            <strong id="clearRightVal" class="clear-value">-- mm</strong>
+          </div>
+          <div class="clear-card" id="clearFrontUsCard">
+            <span class="clear-label">FRONT US (0°)</span>
+            <strong id="clearFrontUsVal" class="clear-value">OPT</strong>
+          </div>
+          <div class="clear-card" id="clearRearCard">
+            <span class="clear-label">REAR US (180°)</span>
+            <strong id="clearRearVal" class="clear-value">OPT</strong>
+          </div>
+        </div>
+
+        <div id="tofHeatmapGrid" class="tof-grid grid-8" role="grid" aria-label="ToF millimeter readings"></div>
+      </section>
+
+      <section class="panel drive-panel" aria-label="Manual and Semi-Auto Drive Controls">
+        <div class="panel-header">
+          <h2>Drive Command Pad</h2>
+          <span id="cmdVelReadout" class="mono-readout">V: 0.00 m/s | W: 0.00 rad/s</span>
+        </div>
+
+        <div class="drive-controls-row">
+          <div id="joystickPad" class="joystick-pad" aria-label="Virtual Joystick">
+            <div class="joystick-crosshair-h"></div>
+            <div class="joystick-crosshair-v"></div>
+            <div id="joystickKnob" class="joystick-knob"></div>
+          </div>
+
+          <div class="key-cluster-wrap">
+            <div class="key-grid" aria-hidden="true">
+              <span></span>
+              <kbd id="keyW">W / ↑</kbd>
+              <span></span>
+              <kbd id="keyA">A / ←</kbd>
+              <kbd id="keyS">S / ↓</kbd>
+              <kbd id="keyD">D / →</kbd>
+            </div>
+            <p class="drive-hint">
+              Hold WASD / Arrows or drag joystick. Spacebar latches E-STOP immediately.
+            </p>
+            <button type="button" id="clearEstopBtn" class="secondary-btn hidden">Clear E-STOP Latch</button>
+          </div>
+        </div>
+      </section>
+    </section>
+
+    <aside id="tuningDrawer" class="panel drawer-panel" aria-label="Tuning, Telemetry and OTA Drawer">
+      <div class="panel-header">
+        <h2>Tuning &amp; Diagnostics</h2>
+        <span id="seqReadout" class="mono-subtle">SEQ #0</span>
+      </div>
+
+      <div class="drawer-scroll">
+        <div class="control-section">
+          <h3>Runtime Motor &amp; Sensor Tuning</h3>
+
+          <div class="slider-field">
+            <div class="slider-top">
+              <label for="maxPwmSlider">Max PWM Cap</label>
+              <span class="pwm-meta-wrap">
+                <span id="pwmWarnBadge" class="pill pill-warn pill-hidden">BOOST &gt;85%</span>
+                <output id="maxPwmOut" for="maxPwmSlider">85%</output>
+              </span>
+            </div>
+            <input type="range" id="maxPwmSlider" min="15" max="95" step="1" value="85">
+            <div class="preset-row">
+              <button type="button" id="pwmPreset85Btn" class="preset-btn">85% Default</button>
+              <button type="button" id="pwmPreset95Btn" class="preset-btn preset-warn">95% Boost</button>
+            </div>
+          </div>
+
+          <div class="slider-field">
+            <div class="slider-top">
+              <label for="scurveKpSlider">S-Curve Gain (Kp)</label>
+              <output id="scurveKpOut" for="scurveKpSlider">0.85</output>
+            </div>
+            <input type="range" id="scurveKpSlider" min="0.10" max="2.50" step="0.05" value="0.85">
+          </div>
+
+          <div class="slider-field">
+            <div class="slider-top">
+              <label for="estopDistSlider">E-Stop Dist (mm)</label>
+              <output id="estopDistOut" for="estopDistSlider">250 mm</output>
+            </div>
+            <input type="range" id="estopDistSlider" min="100" max="800" step="10" value="250">
+          </div>
+
+          <div class="slider-field">
+            <div class="slider-top">
+              <label for="tofPitchSlider">ToF Pitch Angle</label>
+              <output id="tofPitchOut" for="tofPitchSlider">0.0°</output>
+            </div>
+            <input type="range" id="tofPitchSlider" min="-25" max="25" step="0.5" value="0">
+          </div>
+
+          <div class="slider-field">
+            <div class="slider-top">
+              <label for="leftTrimSlider">Left Wheel Trim</label>
+              <output id="leftTrimOut" for="leftTrimSlider">0%</output>
+            </div>
+            <input type="range" id="leftTrimSlider" min="-30" max="30" step="1" value="0">
+          </div>
+
+          <div class="slider-field">
+            <div class="slider-top">
+              <label for="rightTrimSlider">Right Wheel Trim</label>
+              <output id="rightTrimOut" for="rightTrimSlider">0%</output>
+            </div>
+            <input type="range" id="rightTrimSlider" min="-30" max="30" step="1" value="0">
+          </div>
+
+          <div class="compact-num-grid">
+            <label class="num-field" for="wheelTrackInput">
+              <span>Wheel Track (m)</span>
+              <input type="number" id="wheelTrackInput" min="0.080" max="0.300" step="0.002" value="0.136">
+            </label>
+            <label class="num-field" for="encSlotsInput">
+              <span>Encoder Slots</span>
+              <input type="number" id="encSlotsInput" min="4" max="100" step="1" value="20">
+            </label>
+          </div>
+
+          <div class="checkbox-grid">
+            <label class="checkbox-row" for="invertLeftToggle">
+              <input type="checkbox" id="invertLeftToggle" class="visually-hidden" checked>
+              <span>Left Motor Invert</span>
+            </label>
+            <label class="checkbox-row" for="invertRightToggle">
+              <input type="checkbox" id="invertRightToggle" class="visually-hidden">
+              <span>Right Motor Invert</span>
+            </label>
+            <label class="checkbox-row" for="magFusionToggle">
+              <input type="checkbox" id="magFusionToggle" class="visually-hidden">
+              <span>Magnetometer Fusion (6-DOF OFF rec.)</span>
+            </label>
+            <label class="checkbox-row" for="i2c1MhzToggle">
+              <input type="checkbox" id="i2c1MhzToggle" class="visually-hidden">
+              <span>1 MHz I2C Bus</span>
+            </label>
+            <label class="checkbox-row" for="singleEncToggle">
+              <input type="checkbox" id="singleEncToggle" class="visually-hidden">
+              <span>Single Encoder Mode</span>
+            </label>
+          </div>
+        </div>
+
+        <div class="control-section">
+          <h3>Live Hardware Telemetry</h3>
+          <dl class="telemetry-list">
+            <div><dt>Wi-Fi Channel</dt><dd id="telWifiCh">--</dd></div>
+            <div><dt>ESP-NOW Link</dt><dd id="telEspnow">--</dd></div>
+            <div><dt>Slot Encoders (L / R ticks)</dt><dd id="telEncoders">0 / 0</dd></div>
+            <div><dt>Motor Power (L / R ‰)</dt><dd id="telPwm">0 / 0 ‰</dd></div>
+            <div><dt>IMU Roll / Pitch / Yaw</dt><dd id="telImuRpy">0.0° / 0.0° / 0.0°</dd></div>
+            <div><dt>I2C IMU / Mag</dt><dd id="telI2cAddrs">0x68 / 0x0D</dd></div>
+            <div><dt>Ultrasonic (F 0° / R 180°)</dt><dd id="telRearSensor">Optional (None)</dd></div>
+            <div><dt>Battery Rail</dt><dd id="telBattery">7.80 V (7800 mV)</dd></div>
+          </dl>
+        </div>
+
+        <div class="control-section ota-section">
+          <h3>Wireless ESP32 OTA Update</h3>
+          <form id="otaForm" class="ota-form">
+            <label class="ota-field-label" for="otaModeSelect">Upload Route</label>
+            <select id="otaModeSelect">
+              <option value="proxy">Dashboard Proxy (/api/ota)</option>
+              <option value="direct">Direct Browser POST (http://rover2wd.local/update)</option>
+            </select>
+
+            <label class="ota-field-label" for="otaHostInput">Target Rover Host</label>
+            <input type="text" id="otaHostInput" value="rover2wd.local" placeholder="rover2wd.local">
+
+            <label class="ota-field-label" for="otaFileInput">Firmware Binary (.bin)</label>
+            <input type="file" id="otaFileInput" accept=".bin,application/octet-stream">
+
+            <progress id="otaProgress" max="100" value="0">0%</progress>
+            <button type="submit" id="otaSubmitBtn" class="action-btn full-width">Flash Firmware Over Wi-Fi</button>
+            <p id="otaStatusText" class="mono-subtle">Idle — select compiled ESP32 .bin image.</p>
+          </form>
+        </div>
+      </div>
+    </aside>
+  </main>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

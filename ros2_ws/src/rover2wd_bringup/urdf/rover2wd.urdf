@@ -1,0 +1,193 @@
+<?xml version="1.0"?>
+<robot name="rover2wd">
+
+  <material name="chassis_slate">
+    <color rgba="0.18 0.22 0.28 1.0"/>
+  </material>
+  <material name="wheel_rubber">
+    <color rgba="0.12 0.12 0.12 1.0"/>
+  </material>
+  <material name="caster_steel">
+    <color rgba="0.65 0.68 0.72 1.0"/>
+  </material>
+  <material name="sensor_blue">
+    <color rgba="0.10 0.55 0.90 1.0"/>
+  </material>
+
+  <!-- Base footprint on ground directly under drive axle; outer width = 0.1602 m, deck z = 0.060 m -->
+  <link name="base_link">
+    <visual name="chassis_visual">
+      <origin xyz="0.0 0.0 0.040" rpy="0.0 0.0 0.0"/>
+      <geometry>
+        <box size="0.130 0.104 0.040"/>
+      </geometry>
+      <material name="chassis_slate"/>
+    </visual>
+    <visual name="tof_mast_visual">
+      <origin xyz="0.050 0.0 0.1075" rpy="0.0 0.0 0.0"/>
+      <geometry>
+        <cylinder radius="0.005" length="0.095"/>
+      </geometry>
+      <material name="chassis_slate"/>
+    </visual>
+    <collision name="chassis_collision">
+      <origin xyz="0.0 0.0 0.040" rpy="0.0 0.0 0.0"/>
+      <geometry>
+        <box size="0.130 0.104 0.040"/>
+      </geometry>
+    </collision>
+    <inertial>
+      <origin xyz="-0.008 0.0 0.042" rpy="0.0 0.0 0.0"/>
+      <mass value="0.420"/>
+      <inertia ixx="0.00052" ixy="0.0" ixz="0.0" iyy="0.00071" iyz="0.0" izz="0.00098"/>
+    </inertial>
+  </link>
+
+  <link name="left_wheel_link">
+    <visual>
+      <origin xyz="0.0 -0.00015 0.0" rpy="-1.57079632679 0.0 0.0"/>
+      <geometry>
+        <cylinder radius="0.0325" length="0.0245"/>
+      </geometry>
+      <material name="wheel_rubber"/>
+    </visual>
+    <collision>
+      <origin xyz="0.0 -0.00015 0.0" rpy="-1.57079632679 0.0 0.0"/>
+      <geometry>
+        <cylinder radius="0.0325" length="0.0245"/>
+      </geometry>
+    </collision>
+    <inertial>
+      <origin xyz="0.0 0.0 0.0" rpy="-1.57079632679 0.0 0.0"/>
+      <mass value="0.035"/>
+      <inertia ixx="0.000011" ixy="0.0" ixz="0.0" iyy="0.000011" iyz="0.0" izz="0.000018"/>
+    </inertial>
+  </link>
+
+  <joint name="left_wheel_joint" type="continuous">
+    <parent link="base_link"/>
+    <child link="left_wheel_link"/>
+    <origin xyz="0.0 0.068 0.0325" rpy="0.0 0.0 0.0"/>
+    <axis xyz="0.0 1.0 0.0"/>
+  </joint>
+
+  <link name="right_wheel_link">
+    <visual>
+      <origin xyz="0.0 0.00015 0.0" rpy="-1.57079632679 0.0 0.0"/>
+      <geometry>
+        <cylinder radius="0.0325" length="0.0245"/>
+      </geometry>
+      <material name="wheel_rubber"/>
+    </visual>
+    <collision>
+      <origin xyz="0.0 0.00015 0.0" rpy="-1.57079632679 0.0 0.0"/>
+      <geometry>
+        <cylinder radius="0.0325" length="0.0245"/>
+      </geometry>
+    </collision>
+    <inertial>
+      <origin xyz="0.0 0.0 0.0" rpy="-1.57079632679 0.0 0.0"/>
+      <mass value="0.035"/>
+      <inertia ixx="0.000011" ixy="0.0" ixz="0.0" iyy="0.000011" iyz="0.0" izz="0.000018"/>
+    </inertial>
+  </link>
+
+  <joint name="right_wheel_joint" type="continuous">
+    <parent link="base_link"/>
+    <child link="right_wheel_link"/>
+    <origin xyz="0.0 -0.068 0.0325" rpy="0.0 0.0 0.0"/>
+    <axis xyz="0.0 1.0 0.0"/>
+  </joint>
+
+  <link name="caster_link">
+    <visual>
+      <origin xyz="0.0 0.0 0.0" rpy="0.0 0.0 0.0"/>
+      <geometry>
+        <sphere radius="0.015"/>
+      </geometry>
+      <material name="caster_steel"/>
+    </visual>
+    <collision>
+      <origin xyz="0.0 0.0 0.0" rpy="0.0 0.0 0.0"/>
+      <geometry>
+        <sphere radius="0.015"/>
+      </geometry>
+    </collision>
+    <inertial>
+      <origin xyz="0.0 0.0 0.0" rpy="0.0 0.0 0.0"/>
+      <mass value="0.025"/>
+      <inertia ixx="0.000002" ixy="0.0" ixz="0.0" iyy="0.000002" iyz="0.0" izz="0.000002"/>
+    </inertial>
+  </link>
+
+  <joint name="caster_joint" type="fixed">
+    <parent link="base_link"/>
+    <child link="caster_link"/>
+    <origin xyz="0.050 0.0 0.015" rpy="0.0 0.0 0.0"/>
+  </joint>
+
+  <link name="tof_link">
+    <visual>
+      <origin xyz="0.0 0.0 0.0" rpy="0.0 0.0 0.0"/>
+      <geometry>
+        <box size="0.012 0.025 0.018"/>
+      </geometry>
+      <material name="sensor_blue"/>
+    </visual>
+  </link>
+
+  <joint name="tof_joint" type="fixed">
+    <parent link="base_link"/>
+    <child link="tof_link"/>
+    <origin xyz="0.050 0.0 0.155" rpy="0.0 0.0 0.0"/>
+  </joint>
+
+  <link name="imu_link">
+    <visual>
+      <origin xyz="0.0 0.0 0.0" rpy="0.0 0.0 0.0"/>
+      <geometry>
+        <box size="0.020 0.016 0.004"/>
+      </geometry>
+      <material name="sensor_blue"/>
+    </visual>
+  </link>
+
+  <joint name="imu_joint" type="fixed">
+    <parent link="base_link"/>
+    <child link="imu_link"/>
+    <origin xyz="0.0 0.0 0.065" rpy="0.0 0.0 0.0"/>
+  </joint>
+
+  <link name="front_ultrasonic_link">
+    <visual>
+      <origin xyz="0.0 0.0 0.0" rpy="0.0 0.0 0.0"/>
+      <geometry>
+        <box size="0.014 0.044 0.020"/>
+      </geometry>
+      <material name="sensor_blue"/>
+    </visual>
+  </link>
+
+  <joint name="front_ultrasonic_joint" type="fixed">
+    <parent link="base_link"/>
+    <child link="front_ultrasonic_link"/>
+    <origin xyz="0.065 0.0 0.075" rpy="0.0 0.0 0.0"/>
+  </joint>
+
+  <link name="rear_ultrasonic_link">
+    <visual>
+      <origin xyz="0.0 0.0 0.0" rpy="0.0 0.0 0.0"/>
+      <geometry>
+        <box size="0.014 0.044 0.020"/>
+      </geometry>
+      <material name="sensor_blue"/>
+    </visual>
+  </link>
+
+  <joint name="rear_ultrasonic_joint" type="fixed">
+    <parent link="base_link"/>
+    <child link="rear_ultrasonic_link"/>
+    <origin xyz="-0.065 0.0 0.075" rpy="0.0 0.0 3.14159265"/>
+  </joint>
+
+</robot>

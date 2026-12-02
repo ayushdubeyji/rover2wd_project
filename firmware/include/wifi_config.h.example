@@ -1,0 +1,21 @@
+#pragma once
+
+#include <stdint.h>
+
+#ifndef ROVER_ENABLE_WIFI
+#define ROVER_ENABLE_WIFI 0
+#endif
+
+#ifndef ROVER_WIFI_SSID
+#define ROVER_WIFI_SSID "YOUR_WIFI_SSID"
+#endif
+
+#ifndef ROVER_WIFI_PASSWORD
+#define ROVER_WIFI_PASSWORD "YOUR_WIFI_PASSWORD"
+#endif
+
+#ifndef ROVER_MDNS_HOSTNAME
+#define ROVER_MDNS_HOSTNAME "rover2wd"
+#endif
+
+static constexpr uint8_t ROVER_DEFAULT_S3_MAC[6] = {0x00, 0x00, 0x00, 0x00, 0x00, 0x00};
