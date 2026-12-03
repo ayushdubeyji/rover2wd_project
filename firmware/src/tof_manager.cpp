@@ -143,7 +143,6 @@ bool tryInitImager() {
     Serial.println("[TOF] 0x29 detected, uploading 84KB ULD firmware...");
   }
 
-  g_imager.setWireMaxPacketSize(64);
   g_uploading = true;
   bool ok = g_imager.begin(0x29, *g_wire_ptr);
   g_uploading = false;

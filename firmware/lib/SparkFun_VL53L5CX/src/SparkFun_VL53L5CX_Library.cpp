@@ -487,5 +487,6 @@ uint8_t SparkFun_VL53L5CX::getWireMaxPacketSize()
 
 void SparkFun_VL53L5CX::setWireMaxPacketSize(uint8_t newSize)
 {
-    VL53L5CX_i2c->setMaxPacketSize(newSize);
+    if (VL53L5CX_i2c != nullptr)
+        VL53L5CX_i2c->setMaxPacketSize(newSize);
 }
