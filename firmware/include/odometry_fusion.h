@@ -39,6 +39,7 @@ struct Input {
   float accel_y_mps2 = 0.0f;
   bool tof_ok = false;
   uint16_t tof_min_front_mm = ROVER2WD_TOF_INVALID_MM;
+  bool external_slip_freeze = false;
 };
 
 struct Output {
@@ -231,6 +232,10 @@ struct State {
     }
 
     out.ds_center_m = ds_center;
+    if (in.external_slip_freeze) {
+      out.ds_center_m = 0.0f;
+      out.motion_frozen = true;
+    }
     out.d_yaw_rad = d_yaw;
     out.odom_yaw_rad = odom_yaw_rad;
     out.angular_vel_radps = angular_vel_radps;

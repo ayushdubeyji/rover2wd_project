@@ -3,7 +3,7 @@
 #include <stdint.h>
 
 #ifndef ROVER_ENABLE_WIFI
-#define ROVER_ENABLE_WIFI 0
+#define ROVER_ENABLE_WIFI 1
 #endif
 
 #ifndef ROVER_WIFI_SSID

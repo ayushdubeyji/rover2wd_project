@@ -31,6 +31,7 @@ void LocalMap2D::reset(float rover_x_m, float rover_y_m) {
   origin_ix_ = floorCell(rover_x_m) - (GRID_DIM / 2);
   origin_iy_ = floorCell(rover_y_m) - (GRID_DIM / 2);
   memset(cells_, 0, sizeof(cells_));
+  memset(visited_, 0, sizeof(visited_));
 }
 
 void LocalMap2D::recenterAround(float rover_x_m, float rover_y_m) {
@@ -48,7 +49,9 @@ void LocalMap2D::recenterAround(float rover_x_m, float rover_y_m) {
   }
 
   int8_t next[GRID_DIM * GRID_DIM];
+  uint8_t next_vis[GRID_DIM * GRID_DIM];
   memset(next, 0, sizeof(next));
+  memset(next_vis, 0, sizeof(next_vis));
   for (int ny = 0; ny < GRID_DIM; ++ny) {
     const int oy = ny + static_cast<int>(shift_y);
     if (oy < 0 || oy >= GRID_DIM) continue;
@@ -56,9 +59,11 @@ void LocalMap2D::recenterAround(float rover_x_m, float rover_y_m) {
       const int ox = nx + static_cast<int>(shift_x);
       if (ox < 0 || ox >= GRID_DIM) continue;
       next[ny * GRID_DIM + nx] = cells_[oy * GRID_DIM + ox];
+      next_vis[ny * GRID_DIM + nx] = visited_[oy * GRID_DIM + ox];
     }
   }
   memcpy(cells_, next, sizeof(cells_));
+  memcpy(visited_, next_vis, sizeof(visited_));
   origin_ix_ += shift_x;
   origin_iy_ += shift_y;
 }
@@ -94,6 +99,38 @@ void LocalMap2D::setCellWorldForTest(float wx_m, float wy_m, int8_t log_odds) {
   if (worldToGrid(wx_m, wy_m, gx, gy)) {
     cells_[gy * GRID_DIM + gx] = log_odds;
   }
+}
+
+void LocalMap2D::markVisited(float rover_x_m, float rover_y_m, uint8_t amount) {
+  int gx = 0, gy = 0;
+  if (!worldToGrid(rover_x_m, rover_y_m, gx, gy)) {
+    return;
+  }
+  for (int dy = -1; dy <= 1; ++dy) {
+    const int ny = gy + dy;
+    if (ny < 0 || ny >= GRID_DIM) continue;
+    for (int dx = -1; dx <= 1; ++dx) {
+      const int nx = gx + dx;
+      if (nx < 0 || nx >= GRID_DIM) continue;
+      const uint16_t inc = (dx == 0 && dy == 0) ? amount : static_cast<uint16_t>(amount / 2u);
+      const uint16_t next = static_cast<uint16_t>(visited_[ny * GRID_DIM + nx]) + inc;
+      visited_[ny * GRID_DIM + nx] = (next > 255u) ? 255u : static_cast<uint8_t>(next);
+    }
+  }
+}
+
+void LocalMap2D::decayVisited(uint8_t amount) {
+  for (int i = 0; i < GRID_DIM * GRID_DIM; ++i) {
+    visited_[i] = (visited_[i] > amount) ? static_cast<uint8_t>(visited_[i] - amount) : 0u;
+  }
+}
+
+uint8_t LocalMap2D::getVisitedWorld(float wx_m, float wy_m) const {
+  int gx = 0, gy = 0;
+  if (!worldToGrid(wx_m, wy_m, gx, gy)) {
+    return 0u;
+  }
+  return visited_[gy * GRID_DIM + gx];
 }
 
 void LocalMap2D::markVirtualHazardAhead(float rover_x_m, float rover_y_m, float rover_yaw_rad, float dist_m) {
@@ -243,6 +280,8 @@ CorridorScoreResult LocalMap2D::scoreBestCorridor(float rover_x_m,
     float clear_m = 1.80f;
     int free_center = 0;
     int free_flanks = 0;
+    int unknown_frontier = 0;
+    uint32_t visited_sum = 0;
     for (int step = 1; step <= 18; ++step) {
       const float r = static_cast<float>(step) * 0.10f;
       const float cx = rover_x_m + r * dir_x;
@@ -255,14 +294,20 @@ CorridorScoreResult LocalMap2D::scoreBestCorridor(float rover_x_m,
         break;
       }
       if (c_val <= FREE_THRESH) ++free_center;
+      else if (c_val > FREE_THRESH && c_val < OCC_THRESH && step >= 4) ++unknown_frontier;
       if (l_val <= FREE_THRESH) ++free_flanks;
       if (r_val <= FREE_THRESH) ++free_flanks;
+      visited_sum += getVisitedWorld(cx, cy);
     }
 
     const float turn_cost = fabsf(wrapPiMap(theta - current_yaw_rad));
+    const float visit_penalty = static_cast<float>(visited_sum) * 0.045f;
+    const float frontier_bonus = static_cast<float>(unknown_frontier) * 2.5f;
     const float score = clear_m * 100.0f +
                         static_cast<float>(free_center) * 8.0f +
-                        static_cast<float>(free_flanks) * 2.0f -
+                        static_cast<float>(free_flanks) * 2.0f +
+                        frontier_bonus -
+                        visit_penalty -
                         turn_cost * 3.0f;
     if (score > best.best_score) {
       best.best_score = score;

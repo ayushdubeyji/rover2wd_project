@@ -78,7 +78,8 @@ void update(int16_t target_left_permille,
             float dt_sec,
             bool active_brake,
             int16_t& applied_left_permille,
-            int16_t& applied_right_permille) {
+            int16_t& applied_right_permille,
+            float wheel_speed_mps) {
   const float hard_cap = static_cast<float>(RoverConfig::DRV_HARD_MAX_PWM_PCT) * 10.0f;
   const float max_cap = MotorRampMath::clampFloat(static_cast<float>(tuning.max_pwm_pct) * 10.0f, 100.0f, hard_cap);
   const float left_trim_gain = 1.0f + static_cast<float>(tuning.left_trim_pct) * 0.01f;
@@ -89,7 +90,7 @@ void update(int16_t target_left_permille,
 
   const uint32_t now_ms = millis();
   bool hw_brake = false;
-  g_ramp.step(trimmed_left, trimmed_right, max_cap, dt_sec, now_ms, active_brake, hw_brake, RoverState::getBrownoutLevel());
+  g_ramp.step(trimmed_left, trimmed_right, max_cap, dt_sec, now_ms, active_brake, hw_brake, RoverState::getBrownoutLevel(), wheel_speed_mps);
 
   if (hw_brake) {
     writeDrv8833Pair(RoverConfig::PIN_DRV_LEFT_IN1, RoverConfig::PIN_DRV_LEFT_IN2, 0, 0, true);

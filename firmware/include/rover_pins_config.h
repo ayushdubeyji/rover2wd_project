@@ -34,7 +34,7 @@ static constexpr uint8_t DRV_PWM_RES_BITS = 10u;
 static constexpr uint32_t DRV_PWM_MAX_DUTY = (1u << DRV_PWM_RES_BITS) - 1u;
 static constexpr uint8_t DRV_DEFAULT_MAX_PWM_PCT = 85u;
 static constexpr uint8_t DRV_HARD_MAX_PWM_PCT = 95u;
-static constexpr uint8_t DRV_AUTO_MAX_PWM_PCT = 58u;
+static constexpr uint8_t DRV_AUTO_MAX_PWM_PCT = 76u;
 static constexpr uint16_t DRV_MIN_MOVE_PERMILLE = 260u;
 static constexpr uint16_t DRV_TOF_RECOVERY_CAP_PERMILLE = 320u;
 static constexpr uint32_t DRV_SOFT_START_RAMP_MS = 280u;
@@ -64,7 +64,7 @@ static constexpr float MAX_ANGULAR_VEL_RADPS = 4.20f;
 static constexpr uint32_t CMD_VEL_WATCHDOG_MS = 500u;
 
 static constexpr float SCURVE_DEFAULT_KP = 0.85f;
-static constexpr int16_t SCURVE_BASE_SPEED_PERMILLE = 620;
+static constexpr int16_t SCURVE_BASE_SPEED_PERMILLE = 740;
 static constexpr uint16_t SCURVE_DEFAULT_STOP_MM = 250u;
 static constexpr uint16_t SCURVE_CAUTION_SLOW_MM = 550u;
 static constexpr uint16_t SCURVE_CLEAR_CRUISE_MM = 950u;

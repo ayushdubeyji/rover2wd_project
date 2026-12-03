@@ -438,6 +438,45 @@ class TestDashboardEndToEnd(unittest.TestCase):
         self.assertTrue(ok)
         self.assertGreater(len(fake_ser.tx_writes), 0)
 
+    def test_06_udp_lan_discovery_and_dynamic_rover_ip(self) -> None:
+        sys.path.insert(0, str(DASHBOARD_DIR))
+        import json
+        import socket
+        import server
+        from rover2wd_bridge.protocol_codec import RoverToPcTelemetry
+
+        st = server.SharedDashboardState("udp_live", "192.168.0.55")
+        disc = server.LanDiscoveryResponder(st, http_port=8080, discovery_port=0)
+        rt = server.StandaloneUdpRuntime(st, "192.168.0.55", cmd_port=0, telem_port=0, enable_sim=False, auto_serial=False)
+        probe_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        tx_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            disc.open()
+            self.assertIsNotNone(disc.bound_port)
+            probe_sock.settimeout(1.5)
+            probe_sock.sendto(b"ROVER2WD_DISCOVER", ("127.0.0.1", int(disc.bound_port)))
+            disc.poll()
+            reply, _ = probe_sock.recvfrom(1024)
+            info = json.loads(reply.decode("utf-8"))
+            self.assertEqual(info["service"], "rover2wd_dashboard")
+            self.assertEqual(info["http_port"], 8080)
+            self.assertEqual(info["vio_port"], 8443)
+            self.assertEqual(info["rover_ip"], "192.168.0.55")
+
+            rt.open()
+            assert rt._rx_sock is not None
+            telem_port = rt._rx_sock.getsockname()[1]
+            pkt = RoverToPcTelemetry(seq=7, timestamp_ms=500).pack()
+            tx_sock.sendto(pkt, ("127.0.0.1", telem_port))
+            rt.poll_rx()
+            self.assertEqual(rt.rover_ip, "127.0.0.1")
+            self.assertEqual(st.rover_ip, "127.0.0.1")
+        finally:
+            tx_sock.close()
+            probe_sock.close()
+            rt.close()
+            disc.close()
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

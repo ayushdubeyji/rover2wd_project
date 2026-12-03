@@ -55,10 +55,16 @@ struct CasterStuckMonitor {
 
   uint32_t window_start_ms = 0;
   bool window_armed = false;
+  bool slip_suspected = false;
+
+  bool isSlipSuspected() const {
+    return slip_suspected;
+  }
 
   void resetWindow() {
     window_start_ms = 0;
     window_armed = false;
+    slip_suspected = false;
     enc_travel_accum_m = 0.0f;
     imu_dv_x_accum = 0.0f;
     yaw_innov_ema = 0.0f;
@@ -182,7 +188,7 @@ struct CasterStuckMonitor {
       }
     }
 
-    // Bug A fix: evaluate net yaw change over the 600 ms window instead of resetting on jitter gz spikes.
+    // Evaluate net yaw change over the window instead of resetting on jitter gz spikes
     const float net_yaw_change = fabsf(wrapPi(odom_yaw_rad - ref_yaw_rad));
     if (net_yaw_change >= 0.16f) {
       armWindow(now_ms, odom_x_m, odom_y_m, odom_yaw_rad,
@@ -190,11 +196,11 @@ struct CasterStuckMonitor {
       return false;
     }
 
-    if ((now_ms - window_start_ms) < 600u) {
+    const uint32_t win_elapsed = now_ms - window_start_ms;
+    if (win_elapsed < 220u) {
       return false;
     }
 
-    // Bug B fix: median delta across valid ToF columns < 35mm + Front/Rear US delta < 25mm.
     uint16_t col_deltas[8];
     uint8_t valid_cols = 0;
     if (tof_alive && col_min_mm != nullptr) {
@@ -229,13 +235,30 @@ struct CasterStuckMonitor {
         (!rear_us_ok || !ref_rear_us_ok) ||
         (abs(static_cast<int>(rear_us_mm) - static_cast<int>(ref_rear_us_mm)) < 25);
     const bool sensors_stationary = tof_stationary && front_us_stationary && rear_us_stationary;
+    const bool us_stationary = front_us_stationary && rear_us_stationary;
+
+    // Early 220ms zero-slip freeze: halt phantom on-screen odometry immediately when wheels spin in place
+    const bool early_tof_freeze =
+        tof_alive && (valid_cols >= 2u) && (median_col_delta < 30u) && us_stationary &&
+        ((enc_travel_accum_m >= 0.04f) || (yaw_innov_ema > 0.40f));
+    const bool early_open_freeze =
+        (valid_cols < 2u) && us_stationary && (vib_ema > 0.55f) &&
+        (fabsf(imu_dv_x_accum) < 0.12f) && ((enc_travel_accum_m >= 0.04f) || (yaw_innov_ema > 0.40f));
+    slip_suspected = early_tof_freeze || early_open_freeze;
+
+    if (win_elapsed < 450u) {
+      return false;
+    }
 
     const bool locked_enc_stall = ever_saw_enc_ticks && (fabsf(linear_vel_mps) < 0.04f);
     const bool wheel_slip_travel = ever_saw_enc_ticks && (enc_travel_accum_m >= 0.08f) &&
                                    (fabsf(imu_dv_x_accum) < 0.08f);
     const bool yaw_slip = dual_enc_healthy && (yaw_innov_ema > 0.45f);
     const bool imu_vib_slip = (vib_ema > 0.45f);
-    const bool slip_or_vib_stuck = sensors_stationary && (imu_vib_slip || wheel_slip_travel || yaw_slip);
+    const bool closed_room_slip = sensors_stationary && (imu_vib_slip || wheel_slip_travel || yaw_slip);
+    const bool open_room_slip = (valid_cols < 2u) && us_stationary &&
+                                (yaw_slip || (wheel_slip_travel && vib_ema > 0.40f));
+    const bool slip_or_vib_stuck = closed_room_slip || open_room_slip;
 
     if (locked_enc_stall || slip_or_vib_stuck) {
       out_rollback = true;
@@ -300,6 +323,8 @@ struct State {
   uint32_t rot_stall_since_ms = 0;
   uint32_t last_escape_ms = 0;
   uint32_t clean_drive_since_ms = 0;
+  uint32_t cooldown_until_ms = 0;
+  float min_pivot_turn_rad = 1.00f;
   uint8_t repeat_count = 0;
 
   void reset() {
@@ -318,6 +343,8 @@ struct State {
     rot_stall_since_ms = 0;
     last_escape_ms = 0;
     clean_drive_since_ms = 0;
+    cooldown_until_ms = 0;
+    min_pivot_turn_rad = 1.00f;
     repeat_count = 0;
   }
 
@@ -363,7 +390,10 @@ struct State {
         stall_since_ms = 0;
       }
 
+      const bool stall_in_cooldown = (cooldown_until_ms != 0u) &&
+                                     (static_cast<int32_t>(cooldown_until_ms - in.now_ms) > 0);
       const bool stall_tripped =
+          !stall_in_cooldown &&
           (stall_since_ms != 0) && ((in.now_ms - stall_since_ms) >= RoverConfig::SCURVE_STALL_DETECT_MS);
       const bool front_blocked = (in.min_front_mm < in.stop_mm);
 
@@ -377,14 +407,26 @@ struct State {
         stall_since_ms = 0;
         rev_stall_since_ms = 0;
         clean_drive_since_ms = 0;
-        turn_ccw = (in.left_clear_mm >= in.right_clear_mm);
+        if (in.map != nullptr) {
+          const CorridorScoreResult assessed =
+              in.map->scoreBestCorridor(in.odom_x_m, in.odom_y_m, in.odom_yaw_rad, 0.35f);
+          if (assessed.found_clear && fabsf(wrapPi(assessed.best_yaw_rad - in.odom_yaw_rad)) > 0.25f) {
+            turn_ccw = (wrapPi(assessed.best_yaw_rad - in.odom_yaw_rad) >= 0.0f);
+          } else {
+            turn_ccw = (in.left_clear_mm >= in.right_clear_mm);
+          }
+        } else {
+          turn_ccw = (in.left_clear_mm >= in.right_clear_mm);
+        }
 
         if (in.caster_stuck) {
           if (in.map != nullptr) {
             in.map->markVirtualHazardAhead(in.odom_x_m, in.odom_y_m, in.odom_yaw_rad, 0.16f);
+            in.map->markVirtualHazardAhead(in.odom_x_m, in.odom_y_m, in.odom_yaw_rad, 0.24f);
           }
           scan_after_reverse = (repeat_count >= 2u);
           caster_unwedge_rev = true;
+          min_pivot_turn_rad = 1.35f;
           reverse_duration_ms = 450u;
           phase = Phase::COAST;
           phase_start_ms = in.now_ms;
@@ -395,16 +437,19 @@ struct State {
         } else if (repeat_count >= 2u || (sides_tight && rear_tight)) {
           scan_after_reverse = false;
           caster_unwedge_rev = false;
+          min_pivot_turn_rad = 1.00f;
           startScan360(in);
         } else if (!rear_tight) {
           scan_after_reverse = false;
           caster_unwedge_rev = false;
+          min_pivot_turn_rad = 1.00f;
           reverse_duration_ms = RoverConfig::SCURVE_REVERSE_ESCAPE_MS;
           phase = Phase::REVERSE;
           phase_start_ms = in.now_ms;
         } else {
           scan_after_reverse = false;
           caster_unwedge_rev = false;
+          min_pivot_turn_rad = 1.00f;
           phase = Phase::PIVOT;
           phase_start_ms = in.now_ms;
           pivot_start_yaw = in.odom_yaw_rad;
@@ -461,11 +506,19 @@ struct State {
                                 (in.min_front_mm > static_cast<uint16_t>(in.stop_mm + 220u));
       if (in.rear_blocked || rev_stall_tripped || front_opened ||
           rev_elapsed >= reverse_duration_ms) {
+        const bool was_caster_unwedge = caster_unwedge_rev;
         caster_unwedge_rev = false;
         if (scan_after_reverse || (rev_stall_tripped && repeat_count >= 2u)) {
           scan_after_reverse = false;
           startScan360(in);
         } else {
+          if (was_caster_unwedge && in.map != nullptr) {
+            const CorridorScoreResult reassess =
+                in.map->scoreBestCorridor(in.odom_x_m, in.odom_y_m, in.odom_yaw_rad, 0.35f);
+            if (reassess.found_clear && fabsf(wrapPi(reassess.best_yaw_rad - in.odom_yaw_rad)) > 0.20f) {
+              turn_ccw = (wrapPi(reassess.best_yaw_rad - in.odom_yaw_rad) >= 0.0f);
+            }
+          }
           phase = Phase::PIVOT;
           phase_start_ms = in.now_ms;
           pivot_start_yaw = in.odom_yaw_rad;
@@ -473,9 +526,10 @@ struct State {
         }
         out_brake = in.rear_blocked;
       } else {
-        const int16_t rev = clampPm(fminf(420.0f, in.max_cap));
-        out_left = static_cast<int16_t>(-rev);
-        out_right = static_cast<int16_t>(-rev);
+        const float rev_base = fminf(420.0f, in.max_cap);
+        const float osc = caster_unwedge_rev ? ((((rev_elapsed / 140u) & 1u) != 0u) ? 55.0f : -55.0f) : 0.0f;
+        out_left = clampPm(-(rev_base + osc));
+        out_right = clampPm(-(rev_base - osc));
         return true;
       }
     }
@@ -485,7 +539,7 @@ struct State {
       const float turned_rad = in.imu_ok
                                    ? fabsf(wrapPi(in.odom_yaw_rad - pivot_start_yaw))
                                    : (2.2f * 0.001f * static_cast<float>(elapsed));
-      const bool enough_angle = (turned_rad >= 1.00f) &&
+      const bool enough_angle = (turned_rad >= min_pivot_turn_rad) &&
                                 (in.min_front_mm > static_cast<uint16_t>(in.stop_mm + 180u));
       const bool min_time = elapsed >= 220u;
 
@@ -502,6 +556,7 @@ struct State {
 
       if (min_time && enough_angle) {
         phase = Phase::NONE;
+        cooldown_until_ms = in.now_ms + 350u;
         return false;
       }
       if (elapsed >= 1050u || rot_stall_tripped) {
@@ -563,6 +618,7 @@ struct State {
                            (in.min_front_mm >= in.stop_mm);
       if (aligned || elapsed >= 2400u) {
         phase = Phase::NONE;
+        cooldown_until_ms = in.now_ms + 350u;
         repeat_count = 0;
         return false;
       }

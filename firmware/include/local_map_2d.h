@@ -30,6 +30,9 @@ class LocalMap2D {
   int8_t getCellWorld(float wx_m, float wy_m) const;
   void setCellWorldForTest(float wx_m, float wy_m, int8_t log_odds);
   void markVirtualHazardAhead(float rover_x_m, float rover_y_m, float rover_yaw_rad, float dist_m = 0.18f);
+  void markVisited(float rover_x_m, float rover_y_m, uint8_t amount = 8u);
+  void decayVisited(uint8_t amount = 1u);
+  uint8_t getVisitedWorld(float wx_m, float wy_m) const;
 
   void raytraceRay(float x0_m, float y0_m, float x1_m, float y1_m, bool mark_hit_occupied);
 
@@ -56,6 +59,7 @@ class LocalMap2D {
   int32_t origin_ix_;
   int32_t origin_iy_;
   int8_t cells_[GRID_DIM * GRID_DIM];
+  uint8_t visited_[GRID_DIM * GRID_DIM];
 
   bool worldToGrid(float wx_m, float wy_m, int& gx, int& gy) const;
   void addLogOdds(int gx, int gy, int8_t delta);

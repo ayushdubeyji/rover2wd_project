@@ -14,7 +14,8 @@ void update(int16_t target_left_permille,
             float dt_sec,
             bool active_brake,
             int16_t& applied_left_permille,
-            int16_t& applied_right_permille);
+            int16_t& applied_right_permille,
+            float wheel_speed_mps = -1.0f);
 
 void emergencyStop();
 

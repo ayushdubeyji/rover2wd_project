@@ -5,9 +5,11 @@
 #include <string.h>
 
 #include "auto_escape.h"
+#include "bio_nav.h"
 #include "imu_yaw_math.h"
 #include "local_map_2d.h"
 #include "motor_ramp_math.h"
+#include "network_failover.h"
 #include "odometry_fusion.h"
 #include "protocol.h"
 #include "rover_arbitration.h"
@@ -711,6 +713,298 @@ void testThreeTierOdometryFusion() {
   printf("PASS testThreeTierOdometryFusion\n");
 }
 
+void testBioNavZeroHiccupAndAnimalCuriosity() {
+  LocalMap2D map;
+  map.reset(0.0f, 0.0f);
+  // Seed two equally clear corridors (+90 deg North/Left and -90 deg South/Right),
+  // then mark -90 deg (0, -0.5m) as already visited -> rover prefers unvisited +90 deg!
+  for (int i = 1; i <= 15; ++i) {
+    const float r = static_cast<float>(i) * 0.10f;
+    map.setCellWorldForTest(0.0f, r, LocalMap2D::FREE_THRESH - 5);
+    map.setCellWorldForTest(0.0f, -r, LocalMap2D::FREE_THRESH - 5);
+  }
+  map.markVisited(0.0f, -0.50f, 60u);
+  map.markVisited(0.0f, -0.70f, 60u);
+  const CorridorScoreResult novelty = map.scoreBestCorridor(0.0f, 0.0f, 0.0f, 0.45f);
+  assert(novelty.found_clear);
+  assert(sinf(novelty.best_yaw_rad) > 0.5f);  // Strongly prefers unvisited +Y corridor
+
+  // Smooth obstacle arcing: obstacle on right side -> steers cleanly left with BOTH wheels >= +85 (no 160ms reverse deadtime!)
+  BioNav::State nav;
+  nav.reset();
+  BioNav::Input bin{};
+  bin.dt_sec = 0.02f;
+  bin.base_fwd_pm = 520.0f;
+  bin.max_cap_pm = 580.0f;
+  bin.scurve_kp = 0.85f;
+  bin.stop_mm = 250u;
+  bin.imu_ok = true;
+  bin.yaw_rad = 0.0f;
+  bin.map = &map;
+
+  uint16_t cols_right_obs[8] = {1500u, 1450u, 1200u, 700u, 450u, 410u, 420u, 440u};
+  memcpy(bin.col_min_mm, cols_right_obs, sizeof(cols_right_obs));
+  bin.min_front_mm = 410u;
+  bin.left_clear_mm = 1500u;
+  bin.right_clear_mm = 420u;
+
+  for (int k = 0; k < 25; ++k) {
+    bin.now_ms = 1000u + static_cast<uint32_t>(k * 20);
+    const BioNav::Output out = nav.step(bin);
+    assert(out.right_pm > out.left_pm);  // Turning CCW (left)
+    if (k >= 5) {
+      assert(out.left_pm >= 85 && out.right_pm >= 85);  // Zero negative zero-crossings -> ZERO hiccups!
+    }
+  }
+  assert(nav.commit_dir > 0.0f);  // Locked left turn commitment
+
+  // Even if right/left jitters slightly inside commit window, keeps turning left without dithering
+  uint16_t cols_jitter[8] = {900u, 880u, 850u, 480u, 480u, 860u, 910u, 930u};
+  memcpy(bin.col_min_mm, cols_jitter, sizeof(cols_jitter));
+  bin.left_clear_mm = 880u;
+  bin.right_clear_mm = 900u;
+  bin.now_ms = 1600u;  // Within 900ms commit window
+  const BioNav::Output jout = nav.step(bin);
+  assert(jout.right_pm > jout.left_pm);
+
+  printf("PASS testBioNavZeroHiccupAndAnimalCuriosity\n");
+}
+
+void testBackEmfPowerEnvelopePreventsStallBrownout() {
+  MotorRampMath::DualRampState ramp;
+  ramp.reset();
+  bool hw_brake = false;
+
+  // Full throttle (850 permille) slammed at standstill (wheel_speed_mps = 0.0) -> capped <= 590 (no stall brownout!)
+  for (uint32_t t = 100u; t <= 700u; t += 10u) {
+    ramp.step(850.0f, 850.0f, 850.0f, 0.01f, t, false, hw_brake, 0u, 0.0f);
+  }
+  assert(ramp.left <= 590.5f && ramp.right <= 590.5f);
+  assert(ramp.left >= 550.0f);
+
+  // As real wheel speed builds back-EMF (0.55 m/s), controller unlocks full 850 permille!
+  for (uint32_t t = 710u; t <= 1200u; t += 10u) {
+    ramp.step(850.0f, 850.0f, 850.0f, 0.01f, t, false, hw_brake, 0u, 0.55f);
+  }
+  assert(ramp.left > 750.0f && ramp.right > 750.0f);
+
+  // If rover hits carpet/wall and wheels stall to 0.0 m/s, envelope retracts back down <= 590 permille!
+  for (uint32_t t = 1210u; t <= 1600u; t += 10u) {
+    ramp.step(850.0f, 850.0f, 850.0f, 0.01f, t, false, hw_brake, 0u, 0.0f);
+  }
+  assert(ramp.left <= 595.0f && ramp.right <= 595.0f);
+
+  printf("PASS testBackEmfPowerEnvelopePreventsStallBrownout\n");
+}
+
+void testSlipFreezeStopsPhantomOdomAndOpenRoomCasterStuck() {
+  AutoEscape::CasterStuckMonitor mon;
+  mon.reset();
+  OdometryFusion::State odom;
+  odom.reset();
+
+  // Open room (>3.5m -> valid ToF columns = 0, cols = 4000mm), high wheel slip & vibration
+  uint16_t open_cols[8] = {4000u, 4000u, 4000u, 4000u, 4000u, 4000u, 4000u, 4000u};
+  bool rollback = false;
+  bool stuck_fired = false;
+  bool froze_early = false;
+  float ck_x = 0.0f, ck_y = 0.0f;
+  float x = 2.0f, y = 1.0f;
+
+  for (uint32_t t = 100u; t <= 700u; t += 20u) {
+    const float sign = ((t / 20u) % 2u == 0u) ? 1.0f : -1.0f;
+    OdometryFusion::Input oin{};
+    oin.dt_sec = 0.02f;
+    oin.d_left_ticks = 2;
+    oin.d_right_ticks = 2;
+    oin.applied_left_pm = 520;
+    oin.applied_right_pm = 520;
+    oin.imu_ok = true;
+    oin.imu_yaw_rad = 0.02f * sign;
+    oin.gyro_z_radps = 0.25f * sign;
+    oin.external_slip_freeze = mon.isSlipSuspected();
+    const auto oout = odom.step(oin);
+    if (mon.isSlipSuspected()) {
+      assert(oout.motion_frozen);
+      assert(fabsf(oout.ds_center_m) < 1e-6f);
+      froze_early = true;
+    } else if (t > 100u) {
+      x += oout.ds_center_m;
+    }
+    if (mon.update(t, 0.02f, true, 0.45f * sign, -0.45f * sign, oin.gyro_z_radps,
+                   1.0f, 0.0f, 0.0f, 0.0f,
+                   x, y, oin.imu_yaw_rad,
+                   520, 520, true, true, 0.25f, oout.ds_center_m, 0.0f,
+                   true, open_cols, true, 900u, true, 900u,
+                   rollback, ck_x, ck_y)) {
+      stuck_fired = true;
+      break;
+    }
+  }
+  assert(froze_early);
+  assert(stuck_fired && rollback);
+  assert(fabsf(ck_x - 2.0f) < 1e-4f);
+
+  printf("PASS testSlipFreezeStopsPhantomOdomAndOpenRoomCasterStuck\n");
+}
+
+void testCasterWiggleReverseAndReassessment() {
+  LocalMap2D map;
+  map.reset(0.0f, 0.0f);
+  // Seed wide open space at +90 deg (left) vs blocked right side so reassessment steers left
+  for (int i = 1; i <= 14; ++i) {
+    map.setCellWorldForTest(0.0f, static_cast<float>(i) * 0.10f, LocalMap2D::FREE_THRESH - 5);
+    map.setCellWorldForTest(0.40f, -static_cast<float>(i) * 0.10f, LocalMap2D::OCC_THRESH + 10);
+  }
+
+  AutoEscape::State esc;
+  esc.reset();
+  AutoEscape::Input in{};
+  in.dt_sec = 0.02f;
+  in.imu_ok = true;
+  in.enc_alive = true;
+  in.min_front_mm = 900u;
+  in.left_clear_mm = 900u;
+  in.right_clear_mm = 300u;
+  in.stop_mm = 250u;
+  in.max_cap = 580.0f;
+  in.rear_ok = true;
+  in.rear_mm = 900u;
+  in.map = &map;
+
+  int16_t ol = 0, or_ = 0;
+  bool ob = false;
+  in.now_ms = 1000u;
+  in.caster_stuck = true;
+  assert(esc.step(in, ol, or_, ob));
+  assert(esc.phase == AutoEscape::Phase::COAST);
+  assert(map.getCellWorld(0.16f, 0.0f) >= LocalMap2D::OCC_THRESH);
+  assert(map.getCellWorld(0.24f, 0.0f) >= LocalMap2D::OCC_THRESH);
+
+  // During 450ms caster reverse, left & right alternate slightly (< 0 on both!) to wiggle swivel caster free
+  in.caster_stuck = false;
+  in.now_ms = 1120u;
+  assert(esc.step(in, ol, or_, ob));
+  assert(esc.phase == AutoEscape::Phase::REVERSE);
+  assert(ol < 0 && or_ < 0 && ol != or_);
+  const int16_t diff1 = static_cast<int16_t>(ol - or_);
+
+  in.now_ms = 1270u;  // Next 140ms wiggle half-cycle flips polarity
+  assert(esc.step(in, ol, or_, ob));
+  assert(ol < 0 && or_ < 0 && ol != or_);
+  const int16_t diff2 = static_cast<int16_t>(ol - or_);
+  assert((diff1 > 0 && diff2 < 0) || (diff1 < 0 && diff2 > 0));
+
+  printf("PASS testCasterWiggleReverseAndReassessment\n");
+}
+
+void testBioNavHighSpeedScurve() {
+  LocalMap2D map;
+  map.reset(0.0f, 0.0f);
+
+  BioNav::State nav;
+  nav.reset();
+  BioNav::Input bin{};
+  bin.dt_sec = 0.02f;
+  bin.base_fwd_pm = 740.0f;
+  bin.max_cap_pm = 760.0f;
+  bin.scurve_kp = 0.85f;
+  bin.stop_mm = 250u;
+  bin.imu_ok = true;
+  bin.allow_curiosity = false;
+  bin.map = &map;
+  for (int c = 0; c < 8; ++c) bin.col_min_mm[c] = 2000u;
+  bin.min_front_mm = 2000u;
+  bin.left_clear_mm = 1800u;
+  bin.right_clear_mm = 1800u;
+
+  BioNav::Output out{};
+  for (int k = 0; k < 40; ++k) {
+    bin.now_ms = 1000u + static_cast<uint32_t>(k * 20);
+    out = nav.step(bin);
+  }
+  assert(out.left_pm > 640 && out.right_pm > 640);
+
+  // Smooth S-curve arc around right obstacle: responsive carving with inner wheel >= +110 (zero hiccup)
+  bin.col_min_mm[5] = 750u;
+  bin.col_min_mm[6] = 430u;
+  bin.col_min_mm[7] = 380u;
+  bin.min_front_mm = 430u;
+  bin.left_clear_mm = 1650u;
+  bin.right_clear_mm = 380u;
+  for (int k = 0; k < 30; ++k) {
+    bin.now_ms = 1820u + static_cast<uint32_t>(k * 20);
+    out = nav.step(bin);
+    assert(out.left_pm >= 110);
+    assert(out.right_pm > out.left_pm);
+  }
+
+  printf("PASS testBioNavHighSpeedScurve\n");
+}
+
+void testS3OfflineWifiFailoverStateMachine() {
+  NetworkFailover::State fsm;
+  fsm.reset();
+
+  NetworkFailover::Input in{};
+  in.wifi_configured = true;
+  in.wifi_connected = false;
+  in.ota_active = false;
+  in.tof_uploading = false;
+  in.motors_safe = true;
+  in.last_s3_rx_ms = 0u;
+
+  // Before 4500ms boot grace, stay on ESP-NOW Ch 1
+  in.now_ms = 3000u;
+  assert(fsm.step(in) == NetworkFailover::Action::NONE);
+  assert(fsm.phase == NetworkFailover::Phase::ESP_NOW_PRIMARY);
+
+  // Wait while ToF firmware upload or heavy throttle is active
+  in.now_ms = 5000u;
+  in.tof_uploading = true;
+  assert(fsm.step(in) == NetworkFailover::Action::NONE);
+  in.tof_uploading = false;
+  in.motors_safe = false;
+  assert(fsm.step(in) == NetworkFailover::Action::NONE);
+
+  // Once safe and S3 never answered by 5000ms -> connect Wi-Fi
+  in.motors_safe = true;
+  assert(fsm.step(in) == NetworkFailover::Action::START_WIFI);
+  assert(fsm.phase == NetworkFailover::Phase::WIFI_CONNECTING);
+
+  // Connected -> WIFI_ONLINE
+  in.now_ms = 6200u;
+  in.wifi_connected = true;
+  assert(fsm.step(in) == NetworkFailover::Action::ON_WIFI_CONNECTED);
+  assert(fsm.phase == NetworkFailover::Phase::WIFI_ONLINE);
+
+  // Prolonged Wi-Fi dropout (> 8000ms) -> park ESP-NOW Ch 1
+  in.wifi_connected = false;
+  in.now_ms = 7000u;
+  assert(fsm.step(in) == NetworkFailover::Action::NONE);
+  in.now_ms = 15000u;
+  assert(fsm.step(in) == NetworkFailover::Action::PARK_ESPNOW_CH1);
+  assert(fsm.phase == NetworkFailover::Phase::ESP_NOW_PRIMARY);
+
+  // Respect 10000ms backoff before retry, and stay on ESP-NOW if S3 came back
+  in.last_s3_rx_ms = 24000u;
+  in.now_ms = 26000u;
+  assert(fsm.step(in) == NetworkFailover::Action::NONE);
+  assert(fsm.phase == NetworkFailover::Phase::ESP_NOW_PRIMARY);
+
+  // S3 goes offline again (>= 3500ms silent after backoff) -> auto-connect Wi-Fi
+  in.now_ms = 27600u;
+  assert(fsm.step(in) == NetworkFailover::Action::START_WIFI);
+  assert(fsm.phase == NetworkFailover::Phase::WIFI_CONNECTING);
+
+  // Handshake timeout (>= 12000ms) -> park ESP-NOW Ch 1
+  in.now_ms = 39600u;
+  assert(fsm.step(in) == NetworkFailover::Action::PARK_ESPNOW_CH1);
+  assert(fsm.phase == NetworkFailover::Phase::ESP_NOW_PRIMARY);
+
+  printf("PASS testS3OfflineWifiFailoverStateMachine\n");
+}
+
 }  // namespace
 
 int main() {
@@ -724,6 +1018,12 @@ int main() {
   testDualAlternatingUltrasonics();
   testUltrasonicFloorClutterRejection();
   testThreeTierOdometryFusion();
+  testBioNavZeroHiccupAndAnimalCuriosity();
+  testBackEmfPowerEnvelopePreventsStallBrownout();
+  testSlipFreezeStopsPhantomOdomAndOpenRoomCasterStuck();
+  testCasterWiggleReverseAndReassessment();
+  testBioNavHighSpeedScurve();
+  testS3OfflineWifiFailoverStateMachine();
   printf("ALL_ROVER_FW_UNIT_TESTS_PASSED\n");
   return 0;
 }

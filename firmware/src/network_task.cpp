@@ -14,6 +14,7 @@
 #include <math.h>
 #include <string.h>
 
+#include "network_failover.h"
 #include "protocol.h"
 #include "rover_pins_config.h"
 #include "rover_state.h"
@@ -28,6 +29,7 @@ bool g_serial_pc_active = false;
 uint32_t g_telem_seq = 0;
 uint16_t g_pc_aux_seq = 0;
 volatile uint32_t g_serial_rx_packets = 0;
+volatile uint32_t g_last_s3_rx_ms = 0;
 
 #if ROVER_ENABLE_WIFI
 WiFiUDP g_udp;
@@ -37,6 +39,7 @@ bool g_has_pc_ip = false;
 bool g_services_started = false;
 bool g_http_ota_ok = false;
 volatile uint32_t g_udp_rx_packets = 0;
+uint32_t g_last_udp_rx_ms = 0;
 #else
 constexpr uint32_t g_udp_rx_packets = 0;
 #endif
@@ -193,9 +196,11 @@ void onEspNowRecv(const esp_now_recv_info_t* recv_info, const uint8_t* data, int
   if (expected_crc != pkt.crc16) {
     return;
   }
+  const uint32_t rx_ms = millis();
   g_espnow_rx_packets = g_espnow_rx_packets + 1u;
+  g_last_s3_rx_ms = rx_ms;
   g_force_immediate_s3_reply = true;
-  RoverState::applyS3Cmd(pkt, recv_info->src_addr, millis());
+  RoverState::applyS3Cmd(pkt, recv_info->src_addr, rx_ms);
 }
 
 void syncEspNowPeer() {
@@ -388,6 +393,7 @@ void processUdpRx(uint32_t now_ms) {
     if (read_len > 0 && dispatchPcPacket(buf, static_cast<size_t>(read_len), now_ms)) {
       g_pc_ip = g_udp.remoteIP();
       g_has_pc_ip = true;
+      g_last_udp_rx_ms = now_ms;
       g_udp_rx_packets = g_udp_rx_packets + 1u;
     }
   }
@@ -576,49 +582,21 @@ void parkEspNowCh1() {
 void core0TaskEntry(void*) {
   WiFi.persistent(false);
   WiFi.mode(WIFI_STA);
-  WiFi.setTxPower(WIFI_POWER_8_5dBm);
+  WiFi.setTxPower(WIFI_POWER_11dBm);
   WiFi.setAutoReconnect(false);
   WiFi.setSleep(false);
   esp_wifi_set_ps(WIFI_PS_NONE);
   WiFi.setHostname(ROVER_MDNS_HOSTNAME);
 
+  parkEspNowCh1();
 #if ROVER_ENABLE_WIFI
-  bool wifi_connecting = false;
-  uint32_t wifi_attempt_start_ms = millis();
-  uint32_t wifi_parked_since_ms = millis();
   if (isWifiConfigured()) {
-    const int n = WiFi.scanNetworks(false, false, false, 80);
-    int best_idx = -1;
-    int32_t best_rssi = -127;
-    Serial.printf("[NET] 2.4GHz scan (%d APs):", n);
-    for (int i = 0; i < n; ++i) {
-      if (i < 8) {
-        Serial.printf(" '%s'(ch%ld,%lddBm)", WiFi.SSID(i).c_str(),
-                      static_cast<long>(WiFi.channel(i)), static_cast<long>(WiFi.RSSI(i)));
-      }
-      if (WiFi.SSID(i) == ROVER_WIFI_SSID && WiFi.RSSI(i) > best_rssi) {
-        best_rssi = WiFi.RSSI(i);
-        best_idx = i;
-      }
-    }
-    Serial.println();
-    if (best_idx >= 0) {
-      const int32_t ch = WiFi.channel(best_idx);
-      const uint8_t* bssid = WiFi.BSSID(best_idx);
-      Serial.printf("[NET] Connecting '%s' on Ch %ld...\n", ROVER_WIFI_SSID, static_cast<long>(ch));
-      WiFi.begin(ROVER_WIFI_SSID, ROVER_WIFI_PASSWORD, ch, bssid, true);
-      wifi_connecting = true;
-      wifi_attempt_start_ms = millis();
-    } else {
-      Serial.printf("[NET] SSID '%s' not found on 2.4GHz -> locking ESP-NOW Ch 1\n", ROVER_WIFI_SSID);
-      parkEspNowCh1();
-    }
-    WiFi.scanDelete();
+    Serial.printf("[NET] Booted on ESP-NOW Ch 1; Wi-Fi '%s' auto-failover armed when S3 offline\n",
+                  ROVER_WIFI_SSID);
   } else {
-    parkEspNowCh1();
+    Serial.println("[NET] Wi-Fi not configured -> ESP-NOW locked on Ch 1");
   }
 #else
-  parkEspNowCh1();
   Serial.println("[NET] Wi-Fi OFF -> pure ESP-NOW locked on Ch 1");
 #endif
 
@@ -644,6 +622,10 @@ void core0TaskEntry(void*) {
   uint32_t last_pc_telem_ms = 0;
   uint32_t last_pc_aux_ms = 0;
   uint32_t last_bcast_telem_ms = 0;
+  uint32_t last_bcast_aux_ms = 0;
+  uint32_t last_global_bcast_ms = 0;
+  NetworkFailover::State failover;
+  failover.reset();
 #endif
   uint32_t last_serial_telem_ms = 0;
   uint32_t last_serial_aux_ms = 0;
@@ -651,20 +633,49 @@ void core0TaskEntry(void*) {
   uint32_t last_s3_bcast_ms = 0;
   uint32_t last_s3_grid_ms = 0;
   uint32_t last_s3_aux_ms = 0;
+  uint32_t last_espnow_any_tx_ms = 0;
 
   for (;;) {
     const uint32_t now_ms = millis();
     if (!g_ota_in_progress) {
       processSerialRx(now_ms);
     }
+    const SharedCore1Metrics m = RoverState::getCore1Metrics();
 #if ROVER_ENABLE_WIFI
     const bool wifi_connected = (WiFi.status() == WL_CONNECTED);
 
-    if (wifi_connected && !prev_wifi_connected) {
-      wifi_connecting = false;
+    NetworkFailover::Input fin{};
+    fin.now_ms = now_ms;
+    fin.wifi_configured = isWifiConfigured();
+    fin.wifi_connected = wifi_connected;
+    fin.ota_active = g_ota_in_progress;
+    fin.tof_uploading = TofManager::isUploading();
+    fin.motors_safe = (abs(static_cast<int>(m.pwm_left_permille)) <= 450) &&
+                      (abs(static_cast<int>(m.pwm_right_permille)) <= 450);
+    fin.last_s3_rx_ms = g_last_s3_rx_ms;
+
+    const NetworkFailover::Action action = failover.step(fin);
+    if (action == NetworkFailover::Action::START_WIFI) {
+      WiFi.setAutoReconnect(false);
+      WiFi.begin(ROVER_WIFI_SSID, ROVER_WIFI_PASSWORD);
+      Serial.printf("[NET] S3 offline -> auto-connecting Wi-Fi '%s'...\n", ROVER_WIFI_SSID);
+    } else if (action == NetworkFailover::Action::ON_WIFI_CONNECTED) {
       WiFi.setAutoReconnect(true);
+      startNetworkServicesOnce();
       const IPAddress ip = WiFi.localIP();
       Serial.printf("[NET] Wi-Fi connected! SSID='%s' IP=%u.%u.%u.%u Ch=%u RSSI=%d\n",
+                    ROVER_WIFI_SSID, ip[0], ip[1], ip[2], ip[3],
+                    getActiveWifiChannel(), WiFi.RSSI());
+    } else if (action == NetworkFailover::Action::PARK_ESPNOW_CH1) {
+      parkEspNowCh1();
+      Serial.println("[NET] Wi-Fi unavailable -> parked on ESP-NOW Ch 1");
+    }
+
+    if (wifi_connected && !prev_wifi_connected && action != NetworkFailover::Action::ON_WIFI_CONNECTED) {
+      WiFi.setAutoReconnect(true);
+      startNetworkServicesOnce();
+      const IPAddress ip = WiFi.localIP();
+      Serial.printf("[NET] Wi-Fi reconnected! SSID='%s' IP=%u.%u.%u.%u Ch=%u RSSI=%d\n",
                     ROVER_WIFI_SSID, ip[0], ip[1], ip[2], ip[3],
                     getActiveWifiChannel(), WiFi.RSSI());
     }
@@ -676,21 +687,6 @@ void core0TaskEntry(void*) {
       g_http.handleClient();
       if (!g_ota_in_progress) {
         processUdpRx(now_ms);
-      }
-    } else if (isWifiConfigured() && !g_ota_in_progress) {
-      if (wifi_connecting && (now_ms - wifi_attempt_start_ms) >= 7500u) {
-        wifi_connecting = false;
-        wifi_parked_since_ms = now_ms;
-        parkEspNowCh1();
-        Serial.println("[NET] Wi-Fi handshake timeout -> ESP-NOW locked on Ch 1");
-      } else if (!wifi_connecting && (now_ms - wifi_parked_since_ms) >= 60000u) {
-        wifi_parked_since_ms = now_ms;
-        const SharedCore1Metrics m_chk = RoverState::getCore1Metrics();
-        if (m_chk.pwm_left_permille == 0 && m_chk.pwm_right_permille == 0) {
-          wifi_connecting = true;
-          wifi_attempt_start_ms = now_ms;
-          WiFi.begin(ROVER_WIFI_SSID, ROVER_WIFI_PASSWORD);
-        }
       }
     }
 #else
@@ -711,7 +707,6 @@ void core0TaskEntry(void*) {
     RoverState::publishNetworkStatus(net_st);
 
     if (!g_ota_in_progress) {
-      const SharedCore1Metrics m = RoverState::getCore1Metrics();
       if (g_serial_pc_active) {
         if ((now_ms - last_serial_telem_ms) >= 50u) {
           last_serial_telem_ms = now_ms;
@@ -730,17 +725,30 @@ void core0TaskEntry(void*) {
                                           : RoverConfig::TELEM_INTERVAL_NORMAL_MS;
 
       if (wifi_connected && g_services_started) {
-        if (g_has_pc_ip && (now_ms - last_pc_telem_ms) >= pc_interval_ms) {
-          last_pc_telem_ms = now_ms;
-          sendPcTelemetry(m, wifi_ch, now_ms, g_pc_ip);
-        } else if (!g_has_pc_ip && (now_ms - last_bcast_telem_ms) >= 200u) {
-          last_bcast_telem_ms = now_ms;
-          const IPAddress bcast_ip = (~WiFi.subnetMask()) | WiFi.localIP();
-          sendPcTelemetry(m, wifi_ch, now_ms, bcast_ip);
-        }
-        if (g_has_pc_ip && (now_ms - last_pc_aux_ms) >= 100u) {
-          last_pc_aux_ms = now_ms;
-          sendPcAuxSensors(m, g_pc_ip);
+        const bool pc_link_fresh = g_has_pc_ip && ((now_ms - g_last_udp_rx_ms) <= 4500u);
+        const IPAddress bcast_ip = (~WiFi.subnetMask()) | WiFi.localIP();
+        if (pc_link_fresh) {
+          if ((now_ms - last_pc_telem_ms) >= pc_interval_ms) {
+            last_pc_telem_ms = now_ms;
+            sendPcTelemetry(m, wifi_ch, now_ms, g_pc_ip);
+          }
+          if ((now_ms - last_pc_aux_ms) >= 100u) {
+            last_pc_aux_ms = now_ms;
+            sendPcAuxSensors(m, g_pc_ip);
+          }
+        } else {
+          if ((now_ms - last_bcast_telem_ms) >= 120u) {
+            last_bcast_telem_ms = now_ms;
+            sendPcTelemetry(m, wifi_ch, now_ms, bcast_ip);
+          }
+          if ((now_ms - last_global_bcast_ms) >= 600u) {
+            last_global_bcast_ms = now_ms;
+            sendPcTelemetry(m, wifi_ch, now_ms, IPAddress(255, 255, 255, 255));
+          }
+          if ((now_ms - last_bcast_aux_ms) >= 250u) {
+            last_bcast_aux_ms = now_ms;
+            sendPcAuxSensors(m, bcast_ip);
+          }
         }
       }
 #endif
@@ -751,21 +759,25 @@ void core0TaskEntry(void*) {
           g_force_immediate_s3_reply = false;
         }
         const bool due_bcast = (now_ms - last_s3_bcast_ms) >= 300u;
-        if (imm || (RoverState::isMacNonZero(g_registered_peer_mac) &&
-                    (now_ms - last_s3_telem_ms) >= RoverConfig::ESPNOW_TELEM_INTERVAL_MS) ||
-            due_bcast) {
+        const bool has_peer = RoverState::isMacNonZero(g_registered_peer_mac);
+        const bool telem_due = imm ||
+                               (has_peer && (now_ms - last_s3_telem_ms) >= RoverConfig::ESPNOW_TELEM_INTERVAL_MS) ||
+                               due_bcast;
+        const uint32_t grid_interval = has_peer ? 80u : 400u;
+        const bool rf_slot_free = imm || ((now_ms - last_espnow_any_tx_ms) >= 12u);
+
+        if (telem_due && rf_slot_free) {
           last_s3_telem_ms = now_ms;
+          last_espnow_any_tx_ms = now_ms;
           if (due_bcast) last_s3_bcast_ms = now_ms;
           sendS3Telemetry(m, wifi_ch, imm || due_bcast);
-        }
-        const bool has_peer = RoverState::isMacNonZero(g_registered_peer_mac);
-        const uint32_t grid_interval = has_peer ? 80u : 400u;
-        if ((now_ms - last_s3_grid_ms) >= grid_interval) {
+        } else if ((now_ms - last_s3_grid_ms) >= grid_interval && (now_ms - last_espnow_any_tx_ms) >= 12u) {
           last_s3_grid_ms = now_ms;
+          last_espnow_any_tx_ms = now_ms;
           sendS3TofGrid(m, !has_peer);
-        }
-        if ((now_ms - last_s3_aux_ms) >= 100u) {
+        } else if ((now_ms - last_s3_aux_ms) >= 100u && (now_ms - last_espnow_any_tx_ms) >= 12u) {
           last_s3_aux_ms = now_ms;
+          last_espnow_any_tx_ms = now_ms;
           sendS3AuxSensors(m, !has_peer);
         }
       }

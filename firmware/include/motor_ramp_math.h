@@ -18,10 +18,19 @@ inline void applyBrownoutThrottle(float& max_cap, float& accel_ramp_ms, uint8_t 
   if (lvl == 0u) {
     return;
   }
-  const float scale = clampFloat(1.0f - 0.12f * static_cast<float>(lvl), 0.50f, 1.0f);
+  const float scale = clampFloat(1.0f - 0.16f * static_cast<float>(lvl), 0.48f, 1.0f);
   max_cap = fmaxf(400.0f, max_cap * scale);
-  accel_ramp_ms = clampFloat(accel_ramp_ms + 100.0f * static_cast<float>(lvl),
-                             static_cast<float>(RoverConfig::DRV_SOFT_START_RAMP_MS), 720.0f);
+  accel_ramp_ms = clampFloat(accel_ramp_ms + 130.0f * static_cast<float>(lvl),
+                             static_cast<float>(RoverConfig::DRV_SOFT_START_RAMP_MS), 800.0f);
+}
+
+inline float applyBackEmfEnvelope(float eff_cap, float wheel_speed_mps, uint8_t brownout_level) {
+  if (wheel_speed_mps < 0.0f) {
+    return eff_cap;
+  }
+  const float stall_safe = (brownout_level > 0u) ? 520.0f : 590.0f;
+  const float bemf_frac = clampFloat(fabsf(wheel_speed_mps) / 0.50f, 0.0f, 1.0f);
+  return fminf(eff_cap, stall_safe + bemf_frac * fmaxf(0.0f, eff_cap - stall_safe));
 }
 
 inline float rampChannel(float current,
@@ -86,12 +95,14 @@ struct DualRampState {
             uint32_t now_ms,
             bool req_active_brake,
             bool& out_hw_brake,
-            uint8_t brownout_level = 0u) {
+            uint8_t brownout_level = 0u,
+            float wheel_speed_mps = -1.0f) {
     float eff_cap = max_cap;
     float accel_ms = static_cast<float>(RoverConfig::DRV_SOFT_START_RAMP_MS);
     applyBrownoutThrottle(eff_cap, accel_ms, brownout_level);
-    const float cl_left = clampFloat(target_left, -eff_cap, eff_cap);
-    const float cl_right = clampFloat(target_right, -eff_cap, eff_cap);
+    const float bemf_cap = applyBackEmfEnvelope(eff_cap, wheel_speed_mps, brownout_level);
+    const float cl_left = clampFloat(target_left, -bemf_cap, bemf_cap);
+    const float cl_right = clampFloat(target_right, -bemf_cap, bemf_cap);
 
     if (req_active_brake) {
       const bool at_speed = (fabsf(left) > 100.0f) || (fabsf(right) > 100.0f);

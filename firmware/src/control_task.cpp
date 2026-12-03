@@ -8,6 +8,7 @@
 #include <string.h>
 
 #include "auto_escape.h"
+#include "bio_nav.h"
 #include "imu_ahrs.h"
 #include "local_map_2d.h"
 #include "motor_driver.h"
@@ -86,94 +87,47 @@ struct HeadingHoldPid {
   }
 };
 
-float bestGapBias(const TofSnapshot& tof) {
-  float best_score = -1.0f;
-  int best_center_idx = 2;
-  for (int w = 0; w <= 5; ++w) {
-    uint16_t w_min = ROVER2WD_TOF_INVALID_MM;
-    uint32_t w_sum = 0;
-    for (int k = 0; k < 3; ++k) {
-      const uint16_t d = tof.col_min_mm[w + k];
-      if (d < w_min) w_min = d;
-      w_sum += (d < 2200u) ? d : 2200u;
-    }
-    const float w_mean = static_cast<float>(w_sum) / 3.0f;
-    const float ctr_dist = fabsf(static_cast<float>(w) - 2.5f);
-    const float score = 0.70f * static_cast<float>(w_min) + 0.30f * w_mean - ctr_dist * 18.0f;
-    if (score > best_score) {
-      best_score = score;
-      best_center_idx = w + 1;
-    }
+void computeBioDrive(BioNav::State& nav,
+                     float base_fwd_permille,
+                     float user_ccw_bias_permille,
+                     const TofSnapshot& tof,
+                     bool imu_ok,
+                     float odom_x_m,
+                     float odom_y_m,
+                     float yaw_rad,
+                     float gz_radps,
+                     float dt_sec,
+                     const SharedTuningState& tuning,
+                     float max_cap,
+                     bool allow_curiosity,
+                     const LocalMap2D* map_ptr,
+                     uint32_t now_ms,
+                     int16_t& out_left,
+                     int16_t& out_right) {
+  BioNav::Input bin{};
+  bin.now_ms = now_ms;
+  bin.dt_sec = dt_sec;
+  bin.base_fwd_pm = base_fwd_permille;
+  bin.user_ccw_bias_pm = user_ccw_bias_permille;
+  bin.max_cap_pm = max_cap;
+  bin.scurve_kp = tuning.scurve_kp;
+  bin.stop_mm = tuning.emergency_stop_mm;
+  for (int c = 0; c < 8; ++c) {
+    bin.col_min_mm[c] = tof.col_min_mm[c];
   }
-  return (3.5f - static_cast<float>(best_center_idx)) * 0.42f;
-}
-
-void computeScurveDrive(float base_fwd_permille,
-                        float user_ccw_bias_permille,
-                        const TofSnapshot& tof,
-                        bool imu_ok,
-                        float yaw_rad,
-                        float gz_radps,
-                        float dt_sec,
-                        const SharedTuningState& tuning,
-                        float max_cap,
-                        HeadingHoldPid& hpid,
-                        uint32_t now_ms,
-                        int16_t& out_left,
-                        int16_t& out_right) {
-  const float stop_mm = static_cast<float>(tuning.emergency_stop_mm);
-  const float caution_mm = static_cast<float>(RoverConfig::SCURVE_CAUTION_SLOW_MM);
-  const float cruise_mm = static_cast<float>(RoverConfig::SCURVE_CLEAR_CRUISE_MM);
-  const float front = static_cast<float>(tof.min_front_mm);
-
-  const float left_eff = fminf(static_cast<float>(tof.left_clear_mm), 1800.0f);
-  const float right_eff = fminf(static_cast<float>(tof.right_clear_mm), 1800.0f);
-  const bool open_corridor = (front >= cruise_mm) && (left_eff >= 600.0f) &&
-                             (right_eff >= 600.0f) && (fabsf(user_ccw_bias_permille) < 20.0f);
-
-  float ccw_cmd = 0.0f;
-  float w_mag = 0.0f;
-  if (open_corridor) {
-    ccw_cmd = hpid.step(imu_ok, yaw_rad, gz_radps, dt_sec, fminf(180.0f, 0.38f * fabsf(base_fwd_permille)), now_ms);
-  } else {
-    hpid.disarm(now_ms);
-    const float lr_diff = left_eff - right_eff;
-    float sym_break = 0.0f;
-    if (front < caution_mm && fabsf(lr_diff) < 90.0f) {
-      sym_break = (tof.left_clear_mm >= tof.right_clear_mm) ? 0.95f : -0.95f;
-    }
-    const float w_gap = bestGapBias(tof);
-    const float w_lr = tuning.scurve_kp * lr_diff * 0.0022f;
-    const float w_user = (user_ccw_bias_permille / fmaxf(200.0f, max_cap)) * 2.2f;
-    const float obs_w = (front < cruise_mm) ? 1.0f : 0.72f;
-    const float w_ref = clampF((0.60f * w_lr + 0.40f * w_gap + sym_break) * obs_w +
-                               w_user * (1.0f - 0.55f * obs_w),
-                               -2.6f, 2.6f);
-    w_mag = fabsf(w_ref);
-    if (imu_ok) {
-      const float gain_scale = clampF(max_cap / 650.0f, 0.55f, 1.25f);
-      ccw_cmd = clampF((w_ref * 115.0f + (w_ref - gz_radps) * 75.0f) * gain_scale,
-                       -0.80f * max_cap, 0.80f * max_cap);
-    } else {
-      ccw_cmd = clampF(w_ref * 185.0f, -0.75f * max_cap, 0.75f * max_cap);
-    }
-  }
-
-  float speed_scale = 1.0f;
-  if (front < caution_mm) {
-    const float span = fmaxf(50.0f, caution_mm - stop_mm);
-    const float t = clampF((front - stop_mm) / span, 0.0f, 1.0f);
-    speed_scale = 0.40f + 0.25f * t;
-  } else if (front < cruise_mm) {
-    const float span = fmaxf(50.0f, cruise_mm - caution_mm);
-    const float t = clampF((front - caution_mm) / span, 0.0f, 1.0f);
-    speed_scale = 0.65f + 0.35f * t;
-  }
-  const float turn_slow = 1.0f - 0.35f * clampF(w_mag / 2.6f, 0.0f, 1.0f);
-  const float fwd = base_fwd_permille * speed_scale * turn_slow;
-
-  out_left = clampPermille(fwd - ccw_cmd);
-  out_right = clampPermille(fwd + ccw_cmd);
+  bin.min_front_mm = tof.min_front_mm;
+  bin.left_clear_mm = tof.left_clear_mm;
+  bin.right_clear_mm = tof.right_clear_mm;
+  bin.imu_ok = imu_ok;
+  bin.yaw_rad = yaw_rad;
+  bin.gz_radps = gz_radps;
+  bin.odom_x_m = odom_x_m;
+  bin.odom_y_m = odom_y_m;
+  bin.allow_curiosity = allow_curiosity;
+  bin.map = map_ptr;
+  const BioNav::Output bout = nav.step(bin);
+  out_left = bout.left_pm;
+  out_right = bout.right_pm;
 }
 
 void updateStatusLed(uint8_t mode, bool imu_calibrating, uint32_t now_ms) {
@@ -328,11 +282,15 @@ void core1TaskEntry(void*) {
 
   AutoEscape::State auto_escape;
   AutoEscape::CasterStuckMonitor caster_mon;
+  BioNav::State bio_nav;
   auto_escape.reset();
   caster_mon.reset();
+  bio_nav.reset();
   g_local_map.reset(0.0f, 0.0f);
   uint32_t last_mapped_tof_frame = 0;
   uint32_t last_map_update_ms = 0;
+  uint32_t last_visit_mark_ms = 0;
+  uint32_t last_visit_decay_ms = 0;
 
   HeadingHoldPid hpid;
   float nav_w_err_i = 0.0f;
@@ -435,6 +393,7 @@ void core1TaskEntry(void*) {
     if (active_mode != prev_active_mode) {
       auto_escape.reset();
       caster_mon.reset();
+      bio_nav.reset();
     }
     prev_active_mode = active_mode;
     TofManager::update(active_mode, tuning.tof_pitch_deg, tof_snap);
@@ -487,6 +446,7 @@ void core1TaskEntry(void*) {
       g_local_map.reset(0.0f, 0.0f);
       auto_escape.reset();
       caster_mon.reset();
+      bio_nav.reset();
     }
 
     int32_t left_ticks = 0;
@@ -517,6 +477,7 @@ void core1TaskEntry(void*) {
     oin.accel_y_mps2 = imu.accel_y_mps2;
     oin.tof_ok = tof_snap.tof_ok && ((now_ms - tof_snap.last_frame_ms) <= 800u);
     oin.tof_min_front_mm = tof_snap.min_front_mm;
+    oin.external_slip_freeze = caster_mon.isSlipSuspected();
 
     const OdometryFusion::Output oout = odom_fusion.step(oin);
     const float d_yaw = oout.d_yaw_rad;
@@ -525,7 +486,7 @@ void core1TaskEntry(void*) {
     const float ds_center = oout.ds_center_m;
     const float omega_enc = oout.omega_enc_radps;
 
-    const bool freeze_odom = auto_escape.isCoasting() || oout.motion_frozen;
+    const bool freeze_odom = auto_escape.isCoasting() || oout.motion_frozen || caster_mon.isSlipSuspected();
     if (!freeze_odom) {
       const float mid_yaw = odom_yaw_rad - 0.5f * d_yaw;
       odom_x_m += ds_center * cosf(mid_yaw);
@@ -580,12 +541,23 @@ void core1TaskEntry(void*) {
         odom_x_m = caster_ckpt_x;
         odom_y_m = caster_ckpt_y;
         linear_vel_mps = 0.0f;
+        bio_nav.reset();
       }
       if (active_mode == MODE_MANUAL) {
         caster_stuck_now = false;
       }
     } else {
       caster_mon.resetWindow();
+    }
+
+    if (!freeze_odom && !caster_stuck_now && fabsf(linear_vel_mps) > 0.04f &&
+        (now_ms - last_visit_mark_ms) >= 350u) {
+      last_visit_mark_ms = now_ms;
+      g_local_map.markVisited(odom_x_m, odom_y_m, 8u);
+    }
+    if ((now_ms - last_visit_decay_ms) >= 6000u) {
+      last_visit_decay_ms = now_ms;
+      g_local_map.decayVisited(1u);
     }
 
     const bool tof_new_frame = tof_snap.tof_ok && (tof_snap.frame_count != last_mapped_tof_frame);
@@ -613,6 +585,7 @@ void core1TaskEntry(void*) {
       scan_360_active = false;
       auto_escape.reset();
       caster_mon.reset();
+      bio_nav.reset();
     }
 
     int16_t target_left = 0;
@@ -657,10 +630,11 @@ void core1TaskEntry(void*) {
         if ((tof_snap.tof_ok && nav_tof.min_front_mm < tuning.emergency_stop_mm) || front_us_blocked) {
           target_left = -380;
           target_right = 380;
+          bio_nav.reset();
         } else if (tof_snap.tof_ok) {
-          computeScurveDrive(fwd_req, heading_bias, nav_tof, imu.imu_ok && !imu.calibrating,
-                             odom_yaw_rad, imu.gyro_z_radps, dt_sec, tuning, auto_cap, hpid, now_ms,
-                             target_left, target_right);
+          computeBioDrive(bio_nav, fwd_req, heading_bias, nav_tof, imu.imu_ok && !imu.calibrating,
+                          odom_x_m, odom_y_m, odom_yaw_rad, imu.gyro_z_radps, dt_sec, tuning, auto_cap,
+                          false, &g_local_map, now_ms, target_left, target_right);
         } else {
           target_left = clampPermille(fwd_req - heading_bias);
           target_right = clampPermille(fwd_req + heading_bias);
@@ -768,11 +742,12 @@ void core1TaskEntry(void*) {
 
           if (auto_escape.step(buildEscapeInput(), target_left, target_right, active_brake)) {
             hpid.disarm(now_ms);
+            bio_nav.reset();
           } else {
             const float base_fwd = fminf(static_cast<float>(RoverConfig::SCURVE_BASE_SPEED_PERMILLE), auto_cap);
-            computeScurveDrive(base_fwd, 0.0f, nav_tof, imu.imu_ok && !imu.calibrating,
-                               odom_yaw_rad, imu.gyro_z_radps, dt_sec, tuning, auto_cap, hpid, now_ms,
-                               target_left, target_right);
+            computeBioDrive(bio_nav, base_fwd, 0.0f, nav_tof, imu.imu_ok && !imu.calibrating,
+                            odom_x_m, odom_y_m, odom_yaw_rad, imu.gyro_z_radps, dt_sec, tuning, auto_cap,
+                            true, &g_local_map, now_ms, target_left, target_right);
           }
           break;
         }
@@ -825,12 +800,13 @@ void core1TaskEntry(void*) {
 
           if (auto_escape.step(buildEscapeInput(), target_left, target_right, active_brake)) {
             hpid.disarm(now_ms);
+            bio_nav.reset();
           } else {
             const float user_fwd = static_cast<float>(thr) * scale;
             const float user_ccw = -static_cast<float>(str) * scale * 0.65f;
-            computeScurveDrive(user_fwd, user_ccw, nav_tof, imu.imu_ok && !imu.calibrating,
-                               odom_yaw_rad, imu.gyro_z_radps, dt_sec, tuning, auto_cap, hpid, now_ms,
-                               target_left, target_right);
+            computeBioDrive(bio_nav, user_fwd, user_ccw, nav_tof, imu.imu_ok && !imu.calibrating,
+                            odom_x_m, odom_y_m, odom_yaw_rad, imu.gyro_z_radps, dt_sec, tuning, auto_cap,
+                            false, &g_local_map, now_ms, target_left, target_right);
           }
           break;
         }
@@ -888,17 +864,12 @@ void core1TaskEntry(void*) {
             }
             if (auto_escape.step(buildEscapeInput(), target_left, target_right, active_brake)) {
               hpid.disarm(now_ms);
+              bio_nav.reset();
             } else {
-              const CorridorScoreResult map_hint =
-                  g_local_map.scoreBestCorridor(odom_x_m, odom_y_m, odom_yaw_rad, 0.45f);
-              float explore_bias = 0.0f;
-              if (map_hint.found_clear && nav_tof.min_front_mm < RoverConfig::SCURVE_CLEAR_CRUISE_MM) {
-                explore_bias = clampF(wrapPi(map_hint.best_yaw_rad - odom_yaw_rad) * 110.0f, -90.0f, 90.0f);
-              }
-              const float base_fwd = fminf(460.0f, auto_cap);
-              computeScurveDrive(base_fwd, explore_bias, nav_tof, imu.imu_ok && !imu.calibrating,
-                                 odom_yaw_rad, imu.gyro_z_radps, dt_sec, tuning, auto_cap, hpid, now_ms,
-                                 target_left, target_right);
+              const float base_fwd = fminf(640.0f, auto_cap);
+              computeBioDrive(bio_nav, base_fwd, 0.0f, nav_tof, imu.imu_ok && !imu.calibrating,
+                              odom_x_m, odom_y_m, odom_yaw_rad, imu.gyro_z_radps, dt_sec, tuning, auto_cap,
+                              true, &g_local_map, now_ms, target_left, target_right);
             }
           } else {
             auto_escape.reset();
@@ -980,13 +951,20 @@ void core1TaskEntry(void*) {
       }
     }
 
+    const float eff_wheel_spd = odom_fusion.ever_saw_ticks
+                                    ? ((oout.motion_frozen || caster_mon.isSlipSuspected()) ? 0.0f : fabsf(linear_vel_mps))
+                                    : ((imu.imu_ok && !oout.motion_frozen && !caster_mon.isSlipSuspected() && fabsf(linear_vel_mps) > 0.05f)
+                                           ? fminf(0.50f, fabsf(linear_vel_mps))
+                                           : 0.0f);
+
     MotorDriver::update(target_left,
                         target_right,
                         eff_tuning,
                         dt_sec,
                         active_brake,
                         applied_left_permille,
-                        applied_right_permille);
+                        applied_right_permille,
+                        eff_wheel_spd);
 
     uint8_t status_flags = 0;
     if (tof_snap.tof_ok) status_flags |= STATUS_TOF_OK;

@@ -358,6 +358,79 @@ class SharedDashboardState:
             return chosen
 
 
+class LanDiscoveryResponder:
+    """Responds to UDP ROVER2WD_DISCOVER probes so mobile/web clients auto-connect."""
+
+    def __init__(
+        self,
+        state: SharedDashboardState,
+        http_port: int = 8080,
+        discovery_port: int | None = 14552,
+    ) -> None:
+        self.state = state
+        self.http_port = int(http_port)
+        self.discovery_port = discovery_port
+        self.bound_port: int | None = None
+        self._sock: socket.socket | None = None
+
+    def open(self) -> None:
+        if self.discovery_port is None:
+            return
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+            sock.setblocking(False)
+            sock.bind(("0.0.0.0", int(self.discovery_port)))
+            self.bound_port = int(sock.getsockname()[1])
+            self._sock = sock
+        except OSError:
+            try:
+                sock.close()
+            except Exception:
+                pass
+            self._sock = None
+            self.bound_port = None
+
+    def poll(self) -> None:
+        if self._sock is None:
+            return
+        for _ in range(8):
+            try:
+                raw, addr = self._sock.recvfrom(256)
+            except (BlockingIOError, OSError):
+                break
+            if not raw.startswith(b"ROVER2WD_DISCOVER"):
+                continue
+            with self.state.lock:
+                rover_ip = self.state.rover_ip
+                rover_connected = self.state.connected
+                runtime_mode = self.state.runtime_mode
+            reply = json.dumps(
+                {
+                    "service": "rover2wd_dashboard",
+                    "http_port": self.http_port,
+                    "vio_port": 8443,
+                    "rover_ip": rover_ip,
+                    "rover_connected": rover_connected,
+                    "runtime_mode": runtime_mode,
+                }
+            ).encode("utf-8")
+            try:
+                self._sock.sendto(reply, addr)
+            except OSError:
+                pass
+
+    def close(self) -> None:
+        if self._sock is not None:
+            try:
+                self._sock.close()
+            except Exception:
+                pass
+            self._sock = None
+        self.bound_port = None
+
+
 class StandaloneUdpRuntime:
     def __init__(
         self,
@@ -647,7 +720,7 @@ class StandaloneUdpRuntime:
         if latest_pkt is None:
             return
 
-        if not self.enable_sim and sender_ip and self.rover_ip in ("0.0.0.0", "rover2wd.local"):
+        if not self.enable_sim and sender_ip and sender_ip != self.rover_ip:
             self.rover_ip = sender_ip
             self._live_rover_ip = sender_ip
             self._resolved_target_ip = sender_ip
@@ -1417,6 +1490,8 @@ def create_dashboard_app(
     serial_port: str | None = None,
     serial_baud: int = 115200,
     auto_serial: bool = True,
+    http_port: int = 8080,
+    discovery_port: int | None = 14552,
 ) -> FastAPI:
     sim_flag = enable_sim or (os.environ.get("ROVER2WD_SIM", "0") == "1")
     serial_flag = bool(serial_port) or (os.environ.get("ROVER2WD_SERIAL", "") != "")
@@ -1487,14 +1562,23 @@ def create_dashboard_app(
             for dead in stale:
                 ws_clients.discard(dead)
 
+    discovery = LanDiscoveryResponder(shared_state, http_port=http_port, discovery_port=discovery_port)
+
+    async def discovery_loop() -> None:
+        while True:
+            discovery.poll()
+            await asyncio.sleep(0.05)
+
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
         backend.open()
+        discovery.open()
         tasks: list[asyncio.Task[Any]] = []
         try:
             if isinstance(backend, StandaloneUdpRuntime):
                 tasks.append(asyncio.create_task(standalone_io_loop(), name="standalone_udp_io"))
             tasks.append(asyncio.create_task(ws_broadcast_loop(), name="ws_broadcast"))
+            tasks.append(asyncio.create_task(discovery_loop(), name="lan_discovery"))
             yield
         finally:
             for t in tasks:
@@ -1504,6 +1588,7 @@ def create_dashboard_app(
                     await t
                 except asyncio.CancelledError:
                     pass
+            discovery.close()
             backend.close()
 
     app = FastAPI(title="Aether ROS2 Unified Fleet Control Station", lifespan=lifespan)
@@ -1515,6 +1600,7 @@ def create_dashboard_app(
     )
     app.state.shared_state = shared_state
     app.state.backend = backend
+    app.state.discovery = discovery
 
     static_dir = DASHBOARD_DIR / "static"
     assets_dir = DASHBOARD_DIR / "assets"
@@ -1680,6 +1766,7 @@ def main(argv: list[str] | None = None) -> None:
         serial_port=args.serial,
         serial_baud=args.serial_baud,
         auto_serial=not args.no_auto_serial,
+        http_port=args.port,
     )
     uvicorn.run(app, host=args.host, port=args.port, log_level="info")
 
