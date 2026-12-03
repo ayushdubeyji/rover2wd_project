@@ -43,12 +43,12 @@ void writeDrv8833Pair(uint8_t pin_in1, uint8_t pin_in2, int16_t permille, uint32
     duty = hard_duty;
   }
   if (permille > 0) {
-    // DRV8833 slow-decay (brake) PWM: linear low-RPM torque and quiet ultrasonic switching
-    writeLead(pin_in1, RoverConfig::DRV_PWM_MAX_DUTY);
-    writeLead(pin_in2, RoverConfig::DRV_PWM_MAX_DUTY - duty);
+    // DRV8833 fast-decay (coast) PWM: cuts inductive surge & EMI vs slow-decay braking
+    writeLead(pin_in1, duty);
+    writeLead(pin_in2, 0);
   } else {
-    writeLead(pin_in1, RoverConfig::DRV_PWM_MAX_DUTY - duty);
-    writeLead(pin_in2, RoverConfig::DRV_PWM_MAX_DUTY);
+    writeLead(pin_in1, 0);
+    writeLead(pin_in2, duty);
   }
 }
 

@@ -98,28 +98,56 @@ uint8_t SparkFun_VL53L5CX_IO::readMultipleBytes(uint16_t registerAddress, uint8_
     if (bufferSize == 0)
         return (0);
 
-    ScopedI2cLock lk;
-    for (uint8_t attempt = 0; attempt < 2; ++attempt)
-    {
-        const bool send_stop = (attempt != 0);
-        _i2cPort->beginTransmission(_address);
-        _i2cPort->write(highByte(registerAddress));
-        _i2cPort->write(lowByte(registerAddress));
-        uint8_t i2cError = _i2cPort->endTransmission(send_stop);
-        if (i2cError != 0)
-            continue;
+    // Chunk large reads (e.g. 1.3KB 8x8 ranging frames) so I2C never locks the bus >2ms,
+    // IMU reads aren't starved, and transient motor EMI only retries a small chunk.
+    const uint16_t maxChunk = (wireMaxPacketSize >= 16 && wireMaxPacketSize <= 128) ? wireMaxPacketSize : 64;
+    uint32_t offset = 0;
+    uint32_t remaining = bufferSize;
+    uint32_t chunkCount = 0;
 
-        const size_t got = _i2cPort->requestFrom((uint8_t)_address, (size_t)bufferSize);
-        if (got == (size_t)bufferSize)
+    while (remaining > 0)
+    {
+        const uint16_t chunkLen = (remaining > maxChunk) ? maxChunk : (uint16_t)remaining;
+        bool chunkOk = false;
+        for (uint8_t attempt = 0; attempt < 3; ++attempt)
         {
-            for (uint16_t x = 0; x < bufferSize; x++)
-                buffer[x] = (uint8_t)_i2cPort->read();
-            return (0);
+            const bool send_stop = (attempt != 0);
+            {
+                ScopedI2cLock lk;
+                _i2cPort->beginTransmission(_address);
+                _i2cPort->write(highByte(registerAddress));
+                _i2cPort->write(lowByte(registerAddress));
+                uint8_t i2cError = _i2cPort->endTransmission(send_stop);
+                if (i2cError == 0)
+                {
+                    const size_t got = _i2cPort->requestFrom((uint8_t)_address, (size_t)chunkLen);
+                    if (got == (size_t)chunkLen)
+                    {
+                        for (uint16_t x = 0; x < chunkLen; x++)
+                            buffer[offset + x] = (uint8_t)_i2cPort->read();
+                        chunkOk = true;
+                    }
+                    else
+                    {
+                        while (_i2cPort->available())
+                            (void)_i2cPort->read();
+                    }
+                }
+            }
+            if (chunkOk)
+                break;
+            vTaskDelay(1);
         }
-        while (_i2cPort->available())
-            (void)_i2cPort->read();
+        if (!chunkOk)
+            return (1);
+
+        offset += chunkLen;
+        remaining -= chunkLen;
+        registerAddress += chunkLen;
+        if ((++chunkCount & 0x07U) == 0U)
+            vTaskDelay(1);
     }
-    return (1);
+    return (0);
 }
 
 uint8_t SparkFun_VL53L5CX_IO::readSingleByte(uint16_t registerAddress)

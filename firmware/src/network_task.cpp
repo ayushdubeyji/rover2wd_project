@@ -576,7 +576,7 @@ void parkEspNowCh1() {
 void core0TaskEntry(void*) {
   WiFi.persistent(false);
   WiFi.mode(WIFI_STA);
-  WiFi.setTxPower(WIFI_POWER_11dBm);
+  WiFi.setTxPower(WIFI_POWER_8_5dBm);
   WiFi.setAutoReconnect(false);
   WiFi.setSleep(false);
   esp_wifi_set_ps(WIFI_PS_NONE);

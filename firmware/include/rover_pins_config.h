@@ -8,7 +8,7 @@ static constexpr uint8_t PIN_ONBOARD_LED = 22;
 
 static constexpr uint8_t PIN_I2C_SDA = 19;
 static constexpr uint8_t PIN_I2C_SCL = 23;
-static constexpr uint32_t I2C_CLOCK_DEFAULT_HZ = 400000u;
+static constexpr uint32_t I2C_CLOCK_DEFAULT_HZ = 250000u;
 static constexpr uint32_t I2C_CLOCK_FAST_HZ = 1000000u;
 static constexpr uint8_t PIN_TOF_LPN = 18;
 static constexpr uint8_t PIN_FRONT_US_TRIG = 4;
@@ -29,7 +29,7 @@ static constexpr uint8_t PIN_DRV_LEFT_IN2_ALT = 13;
 static constexpr uint8_t PIN_DRV_RIGHT_IN3 = 27;
 static constexpr uint8_t PIN_DRV_RIGHT_IN4 = 14;
 static constexpr uint8_t PIN_DRV_RIGHT_IN4_ALT = 16;
-static constexpr uint32_t DRV_PWM_FREQ_HZ = 18000u;
+static constexpr uint32_t DRV_PWM_FREQ_HZ = 4000u;
 static constexpr uint8_t DRV_PWM_RES_BITS = 10u;
 static constexpr uint32_t DRV_PWM_MAX_DUTY = (1u << DRV_PWM_RES_BITS) - 1u;
 static constexpr uint8_t DRV_DEFAULT_MAX_PWM_PCT = 85u;

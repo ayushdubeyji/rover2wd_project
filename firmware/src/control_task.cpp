@@ -296,7 +296,7 @@ void core1TaskEntry(void*) {
   Serial.flush();
   RearSensors::begin();
   TofManager::startBackgroundTask(Wire, i2c_mutex, init_cmd.requested_mode);
-  Wire.setTimeOut(80);
+  Wire.setTimeOut(160);
 
   float odom_x_m = 0.0f;
   float odom_y_m = 0.0f;
@@ -417,12 +417,12 @@ void core1TaskEntry(void*) {
                       applied_left_permille, applied_right_permille, RoverState::getBrownoutLevel());
       }
     }
-    if (!brownout_decayed && now_ms >= 15000u) {
+    if (!brownout_decayed && now_ms >= 120000u) {
       RoverState::decayBrownoutLevel();
       brownout_decayed = true;
     } else if (RoverState::getBrownoutLevel() > 0u &&
                last_tof_sag_ms != 0u &&
-               (now_ms - last_tof_sag_ms) >= 25000u) {
+               (now_ms - last_tof_sag_ms) >= 120000u) {
       RoverState::decayBrownoutLevel();
       last_tof_sag_ms = now_ms;
     }
@@ -719,14 +719,14 @@ void core1TaskEntry(void*) {
             int16_t thr = clampPermille(shaped_thr);
             const int16_t str = clampPermille(shaped_str);
 
+            const bool manual_front_block =
+                front_us_blocked && !(tof_snap.tof_ok && tof_snap.min_front_mm >= 450u);
             if (thr < 0 && rear_blocked) {
               thr = 0;
               shaped_thr = 0.0f;
-              active_brake = (rear_snap.rear_mm < RoverConfig::REAR_US_HARD_STOP_MM);
-            } else if (thr > 0 && front_us_blocked) {
+            } else if (thr > 0 && manual_front_block) {
               thr = 0;
               shaped_thr = 0.0f;
-              active_brake = (rear_snap.front_us_mm < RoverConfig::FRONT_US_HARD_STOP_MM);
             }
             const float scale = max_cap / 1000.0f;
             const float fwd = static_cast<float>(thr) * scale;

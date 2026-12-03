@@ -41,8 +41,8 @@ uint16_t g_shared_left_clear = ROVER2WD_TOF_INVALID_MM;
 uint16_t g_shared_right_clear = ROVER2WD_TOF_INVALID_MM;
 
 uint32_t effectiveWireClock() {
-  if (g_runtime_dropout_count > 0u && g_target_i2c_hz > 250000u) {
-    return (g_runtime_dropout_count >= 2u) ? 150000u : 250000u;
+  if (g_runtime_dropout_count > 0u && g_target_i2c_hz > 200000u) {
+    return 200000u;
   }
   return g_target_i2c_hz;
 }
@@ -75,7 +75,7 @@ void recoverI2cBusLocked() {
   g_wire_ptr->setBufferSize(2048);
   g_wire_ptr->begin(RoverConfig::PIN_I2C_SDA, RoverConfig::PIN_I2C_SCL);
   g_wire_ptr->setClock(effectiveWireClock());
-  g_wire_ptr->setTimeOut(80);
+  g_wire_ptr->setTimeOut(160);
   if (g_i2c_mtx != nullptr) xSemaphoreGive(g_i2c_mtx);
 }
 
@@ -113,9 +113,6 @@ bool applyProfile(bool use_4x4, bool stop_first) {
 
 bool tryInitImager() {
   if (g_wire_ptr == nullptr) return false;
-  if (g_runtime_dropout_count > 0u || g_init_fail_count > 0u) {
-    recoverI2cBusLocked();
-  }
   pinMode(RoverConfig::PIN_TOF_LPN, OUTPUT);
   digitalWrite(RoverConfig::PIN_TOF_LPN, LOW);
   vTaskDelay(pdMS_TO_TICKS(25));
@@ -133,7 +130,7 @@ bool tryInitImager() {
 
   bool clock_changed_for_retry = false;
   if (g_init_fail_count > 0u || g_runtime_dropout_count > 0u) {
-    const uint32_t clk = (g_init_fail_count & 1u) ? 100000u : 200000u;
+    const uint32_t clk = (g_init_fail_count & 1u) ? 150000u : 200000u;
     if (g_i2c_mtx != nullptr) xSemaphoreTake(g_i2c_mtx, portMAX_DELAY);
     g_wire_ptr->setClock(clk);
     if (g_i2c_mtx != nullptr) xSemaphoreGive(g_i2c_mtx);
@@ -146,6 +143,7 @@ bool tryInitImager() {
     Serial.println("[TOF] 0x29 detected, uploading 84KB ULD firmware...");
   }
 
+  g_imager.setWireMaxPacketSize(64);
   g_uploading = true;
   bool ok = g_imager.begin(0x29, *g_wire_ptr);
   g_uploading = false;
@@ -160,8 +158,8 @@ bool tryInitImager() {
                   static_cast<unsigned long>(g_imager.lastError.lastErrorValue));
     return false;
   }
-  // Short 32-byte I2C transactions resist high-throttle motor switching noise
-  g_imager.setWireMaxPacketSize(32);
+  // 64-byte chunked reads & writes fit cleanly within ~2.3ms @ 250kHz without starving IMU
+  g_imager.setWireMaxPacketSize(64);
   const bool want_4x4 = modeUses4x4(g_req_mode);
   const bool prof_ok = applyProfile(want_4x4, false);
   if (!prof_ok) {
