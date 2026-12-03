@@ -40,7 +40,8 @@ void IRAM_ATTR handleEchoIsr(UsHardwareChannel& ch, uint8_t channel_id) {
     return;
   }
   if (digitalRead(ch.echo_pin) == HIGH) {
-    if (ch.rise_us == 0 && since_trig >= 150u && since_trig <= 12000u) {
+    // HC-SR04 hardware asserts ECHO synchronously 200-800us after TRIG; reject stray motor EMI >1.2ms
+    if (ch.rise_us == 0 && since_trig >= 150u && since_trig <= 1200u) {
       ch.rise_us = now_us;
     } else {
       ch.rise_us = 0;

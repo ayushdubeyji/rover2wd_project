@@ -18,10 +18,10 @@ inline void applyBrownoutThrottle(float& max_cap, float& accel_ramp_ms, uint8_t 
   if (lvl == 0u) {
     return;
   }
-  const float scale = clampFloat(1.0f - 0.18f * static_cast<float>(lvl), 0.45f, 1.0f);
+  const float scale = clampFloat(1.0f - 0.12f * static_cast<float>(lvl), 0.50f, 1.0f);
   max_cap = fmaxf(400.0f, max_cap * scale);
-  accel_ramp_ms = clampFloat(accel_ramp_ms + 150.0f * static_cast<float>(lvl),
-                             static_cast<float>(RoverConfig::DRV_SOFT_START_RAMP_MS), 950.0f);
+  accel_ramp_ms = clampFloat(accel_ramp_ms + 100.0f * static_cast<float>(lvl),
+                             static_cast<float>(RoverConfig::DRV_SOFT_START_RAMP_MS), 720.0f);
 }
 
 inline float rampChannel(float current,
@@ -53,8 +53,7 @@ inline float rampChannel(float current,
     return current + ((diff > 0.0f) ? decel_step : -decel_step);
   }
   const float accel_sec = fmaxf(0.05f, accel_ramp_ms * 0.001f);
-  // Two-stage high-current S-curve feathering above 58% duty to prevent LDO/ToF sag
-  const float torque_scale = (fabsf(current) >= 580.0f) ? 0.38f : 1.0f;
+  const float torque_scale = (fabsf(current) >= 650.0f) ? 0.65f : 1.0f;
   const float max_step = (max_cap / accel_sec) * dt * torque_scale;
   const float diff = eff_target - current;
   if (fabsf(diff) <= max_step) {
@@ -133,16 +132,6 @@ struct DualRampState {
       stagger_armed = false;
     }
     right = rampChannel(right, eff_target_right, eff_cap, dt_sec, now_ms, right_hold_until_ms, accel_ms);
-
-    // Combined dual-motor current ceiling: cap |L| + |R| <= 1.55 * eff_cap so simultaneous
-    // full-throttle draw cannot exceed battery C-rate and trip the ESP32 brownout detector.
-    const float sum_abs = fabsf(left) + fabsf(right);
-    const float dual_budget = eff_cap * 1.55f;
-    if (sum_abs > dual_budget && sum_abs > 1.0f) {
-      const float k = dual_budget / sum_abs;
-      left *= k;
-      right *= k;
-    }
   }
 };
 

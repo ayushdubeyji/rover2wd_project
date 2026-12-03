@@ -160,6 +160,9 @@ struct ChannelFilter {
     }
 
     if (valid_streak >= 3u) {
+      if (ring_count >= 3u && madMm() > 35u) {
+        return;
+      }
       detected = true;
       const uint16_t med_now = medianMm();
       dist_mm = med_now;
@@ -238,6 +241,9 @@ inline bool evaluateFrontBlock(const ChannelFilter& f,
     return false;
   }
   if (f.dist_mm < RoverConfig::FRONT_US_HARD_STOP_MM) {
+    if (tof_ok && tof_min_front_mm >= 450u && f.dist_mm >= 65u) {
+      return (f.valid_streak >= 4u) && (f.range_rate_mmps < -55.0f);
+    }
     return true;
   }
   if (tof_ok && tof_min_front_mm < static_cast<uint16_t>(stop_mm + 180u)) {

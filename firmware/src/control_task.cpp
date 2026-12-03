@@ -461,7 +461,8 @@ void core1TaskEntry(void*) {
     const bool rear_blocked = cmd.rear_guard_enabled && rear_snap.rear_blocked;
     const bool front_us_blocked = rear_snap.front_blocked;
     TofSnapshot nav_tof = tof_snap;
-    if (front_us_blocked && rear_snap.front_us_mm < nav_tof.min_front_mm) {
+    const bool tof_clear_override = tof_snap.tof_ok && (tof_snap.min_front_mm >= 420u);
+    if (front_us_blocked && !tof_clear_override && rear_snap.front_us_mm < nav_tof.min_front_mm) {
       nav_tof.min_front_mm = rear_snap.front_us_mm;
     }
     if (TofManager::isDeviceSeen()) {
@@ -711,9 +712,9 @@ void core1TaskEntry(void*) {
             if (abs(raw_str) < 35) raw_str = 0;
             const float u_thr = static_cast<float>(raw_thr) * 0.001f;
             const float u_str = static_cast<float>(raw_str) * 0.001f;
-            const float goal_thr = (0.40f * u_thr + 0.60f * u_thr * fabsf(u_thr)) * 1000.0f;
-            const float goal_str = (0.45f * u_str + 0.55f * u_str * fabsf(u_str)) * 1000.0f;
-            const float slew = 2200.0f * dt_sec;
+            const float goal_thr = (0.65f * u_thr + 0.35f * u_thr * fabsf(u_thr)) * 1000.0f;
+            const float goal_str = (0.55f * u_str + 0.45f * u_str * fabsf(u_str)) * 1000.0f;
+            const float slew = 3200.0f * dt_sec;
             shaped_thr += clampF(goal_thr - shaped_thr, -slew, slew);
             shaped_str += clampF(goal_str - shaped_str, -slew, slew);
             int16_t thr = clampPermille(shaped_thr);
