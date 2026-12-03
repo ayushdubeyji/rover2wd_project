@@ -1,23 +1,29 @@
 :root {
-  color-scheme: light;
-  --brand-color: #0369a1;
-  --brand-soft: #e0f2fe;
-  --brand-border: #7dd3fc;
-  --accent-emerald: #047857;
-  --accent-amber: #b45309;
-  --danger-red: #dc2626;
-  --danger-red-bright: #b91c1c;
-  --bg-canvas: #f1f5f9;
-  --bg-surface: #ffffff;
-  --bg-elevated: #f8fafc;
-  --border-subtle: #cbd5e1;
-  --border-strong: #94a3b8;
-  --text-primary: #0f172a;
-  --text-secondary: #475569;
-  --scrollbar-track: #e2e8f0;
-  --scrollbar-thumb: #64748b;
-  --target-size: 24px;
-  --shadow-card: 0 1px 3px rgba(15, 23, 42, 0.08), 0 1px 2px rgba(15, 23, 42, 0.04);
+  color-scheme: dark;
+  --brand-color: #ff7a1a;
+  --brand-soft: rgba(255, 122, 26, 0.16);
+  --brand-border: #ff7a1a;
+  --accent: #38bdf8;
+  --accent-green: #10b981;
+  --accent-violet: #8b5cf6;
+  --accent-emerald: #10b981;
+  --accent-amber: #f59e0b;
+  --danger-red: #ef4444;
+  --danger-red-bright: #dc2626;
+  --bg-canvas: #070b14;
+  --bg-surface: #0f172a;
+  --bg-elevated: #1e293b;
+  --bg-card: #111827;
+  --border: #1e293b;
+  --border-subtle: #1e293b;
+  --border-strong: #334155;
+  --text-primary: #f8fafc;
+  --text-secondary: #94a3b8;
+  --text-dim: #94a3b8;
+  --scrollbar-track: #0b1120;
+  --scrollbar-thumb: #334155;
+  --target-size: 28px;
+  --shadow-card: 0 4px 14px rgba(0, 0, 0, 0.45);
   --font-sans: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
   --font-mono: "JetBrains Mono", Consolas, "Liberation Mono", monospace;
   scrollbar-color: var(--scrollbar-thumb) var(--scrollbar-track);
@@ -1031,3 +1037,486 @@ progress {
     border: none;
   }
 }
+
+/* Unified ROS2 Fleet Command Station Additions */
+.fleet-shell-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px 14px;
+  padding: 10px 16px;
+  background: linear-gradient(90deg, #0b1120 0%, #111827 55%, #171530 100%);
+  border-bottom: 2px solid #ff7a1a;
+  position: sticky;
+  top: 0;
+  z-index: 60;
+}
+
+.fleet-brand {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.fleet-brand-title {
+  margin: 0;
+  font-size: 1.02rem;
+  font-weight: 800;
+  letter-spacing: 0.04em;
+  color: #f8fafc;
+}
+
+.fleet-brand-sub {
+  font-size: 0.72rem;
+  color: #38bdf8;
+  font-family: var(--font-mono);
+}
+
+.fleet-tabs {
+  display: inline-flex;
+  gap: 6px;
+  background: #070b14;
+  padding: 4px;
+  border-radius: 10px;
+  border: 1px solid #334155;
+}
+
+.fleet-tab-btn {
+  border: 1px solid transparent;
+  background: transparent;
+  color: #94a3b8;
+  font-size: 0.78rem;
+  font-weight: 700;
+  padding: 6px 12px;
+  border-radius: 7px;
+  cursor: pointer;
+}
+
+.fleet-tab-btn.active {
+  background: rgba(255, 122, 26, 0.18);
+  border-color: #ff7a1a;
+  color: #ffb37b;
+}
+
+.fleet-endpoints {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  font-size: 0.72rem;
+  font-family: var(--font-mono);
+}
+
+.fleet-endpoints input {
+  width: 170px;
+  padding: 4px 8px;
+  border-radius: 6px;
+  border: 1px solid #334155;
+  background: #070b14;
+  color: #e2e8f0;
+  font-size: 0.72rem;
+  font-family: var(--font-mono);
+}
+
+.fleet-estop-all {
+  background: linear-gradient(135deg, #ef4444, #991b1b);
+  color: #fff;
+  border: 1px solid #fca5a5;
+  border-radius: 8px;
+  padding: 7px 14px;
+  font-weight: 800;
+  font-size: 0.8rem;
+  letter-spacing: 0.04em;
+  cursor: pointer;
+  box-shadow: 0 2px 12px rgba(239, 68, 68, 0.35);
+}
+
+.fleet-main-layout {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  padding: 12px 14px 28px;
+}
+
+body[data-fleet-view="split"] .fleet-main-layout {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  align-items: start;
+}
+
+@media (max-width: 1480px) {
+  body[data-fleet-view="split"] .fleet-main-layout {
+    grid-template-columns: 1fr;
+  }
+}
+
+.fleet-hidden {
+  display: none !important;
+}
+
+.fleet-section-frame {
+  border: 1px solid #1e293b;
+  border-radius: 12px;
+  background: #0b1120;
+  overflow: hidden;
+}
+
+.visual-dual-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 12px;
+}
+
+@media (max-width: 1080px) {
+  .visual-dual-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+.twin-2wd-box {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+#twin2wdCanvas {
+  width: 100%;
+  height: 360px;
+  border-radius: 8px;
+  overflow: hidden;
+  border: 1px solid #334155;
+  background: #070b14;
+  position: relative;
+}
+
+.twin-cam-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.twin-cam-btn {
+  padding: 4px 9px;
+  font-size: 0.72rem;
+  font-weight: 600;
+  border-radius: 6px;
+  border: 1px solid #334155;
+  background: #1e293b;
+  color: #cbd5e1;
+  cursor: pointer;
+}
+
+.twin-cam-btn.active {
+  border-color: #8b5cf6;
+  background: rgba(139, 92, 246, 0.22);
+  color: #ddd6fe;
+}
+
+/* Mecanum panel components harmonized inside unified dark HUD */
+#panel-mecanum header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  padding: 12px 16px;
+  background: rgba(17, 24, 39, 0.92);
+  border-bottom: 1px solid #1e293b;
+}
+
+#panel-mecanum .logo {
+  font-size: 1.05rem;
+  font-weight: 800;
+  color: #f8fafc;
+}
+
+#panel-mecanum .badge {
+  padding: 4px 10px;
+  border-radius: 999px;
+  font-size: 0.75rem;
+  font-weight: 700;
+}
+
+#panel-mecanum .badge.online {
+  background: rgba(16, 185, 129, 0.2);
+  color: #34d399;
+  border: 1px solid #10b981;
+}
+
+#panel-mecanum .badge.offline {
+  background: rgba(239, 68, 68, 0.2);
+  color: #f87171;
+  border: 1px solid #ef4444;
+}
+
+#panel-mecanum .dashboard-grid {
+  padding: 12px;
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
+  gap: 12px;
+}
+
+#panel-mecanum .card {
+  background: #111827;
+  border: 1px solid #1e293b;
+  border-radius: 10px;
+  padding: 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+#panel-mecanum .card-title {
+  font-size: 0.8rem;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: #94a3b8;
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+}
+
+#panel-mecanum .mode-buttons {
+  display: grid;
+  grid-template-columns: repeat(2, 1fr);
+  gap: 6px;
+}
+
+#panel-mecanum .btn-mode,
+#panel-mecanum .mode-btn {
+  padding: 7px 9px;
+  border: 1px solid #334155;
+  background: #1e293b;
+  color: #e2e8f0;
+  border-radius: 6px;
+  font-size: 0.78rem;
+  cursor: pointer;
+}
+
+#panel-mecanum .btn-mode.active {
+  border-color: #ff7a1a;
+  background: rgba(255, 122, 26, 0.22);
+  color: #ffb37b;
+}
+
+#panel-mecanum .stats-grid {
+  display: grid;
+  grid-template-columns: repeat(2, 1fr);
+  gap: 8px;
+}
+
+#panel-mecanum .stat-box {
+  background: #0b1120;
+  padding: 9px;
+  border-radius: 8px;
+  border: 1px solid #1e293b;
+}
+
+#panel-mecanum .stat-value {
+  font-size: 0.96rem;
+  font-weight: 700;
+  color: #38bdf8;
+  font-family: var(--font-mono);
+}
+
+#panel-mecanum .stat-label {
+  font-size: 0.65rem;
+  color: #94a3b8;
+  text-transform: uppercase;
+}
+
+#panel-mecanum .chart-box {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+#panel-mecanum .chart-header {
+  display: flex;
+  justify-content: space-between;
+  font-size: 0.72rem;
+  color: #94a3b8;
+}
+
+#panel-mecanum canvas {
+  width: 100%;
+  height: 92px;
+  border-radius: 6px;
+  background: #070b14;
+  border: 1px solid #1e293b;
+}
+
+/* Dark polish on existing Rover2WD controls */
+.topbar {
+  background: linear-gradient(180deg, #0f172a 0%, #0b1120 100%) !important;
+  border-bottom: 1px solid #1e293b !important;
+}
+
+.brand-icon {
+  background: #070b14 !important;
+  border-color: #334155 !important;
+}
+
+.pill-neutral {
+  background: #1e293b !important;
+  color: #cbd5e1 !important;
+  border-color: #334155 !important;
+}
+
+.pill-ok {
+  background: rgba(16, 185, 129, 0.16) !important;
+  color: #34d399 !important;
+  border-color: #10b981 !important;
+}
+
+.pill-warn {
+  background: rgba(245, 158, 11, 0.18) !important;
+  color: #fbbf24 !important;
+  border-color: #f59e0b !important;
+}
+
+.pill-offline {
+  background: rgba(239, 68, 68, 0.18) !important;
+  color: #fca5a5 !important;
+  border-color: #ef4444 !important;
+}
+
+.clear-card.center {
+  background: rgba(255, 122, 26, 0.14) !important;
+  border-color: #ff7a1a !important;
+}
+
+.clear-card.card-danger {
+  background: rgba(239, 68, 68, 0.18) !important;
+  border-color: #ef4444 !important;
+}
+
+.clear-card.card-warn {
+  background: rgba(245, 158, 11, 0.18) !important;
+  border-color: #f59e0b !important;
+}
+
+.clear-card.card-ok {
+  background: rgba(16, 185, 129, 0.14) !important;
+  border-color: #10b981 !important;
+}
+
+.canvas-shell {
+  background: #070b14 !important;
+  min-block-size: 320px !important;
+  height: 360px !important;
+}
+
+#mapCanvas {
+  width: 100% !important;
+  height: 100% !important;
+  min-block-size: 260px !important;
+  max-width: 100%;
+}
+
+/* Split view prevents horizontal 3-column squeeze inside half-screen frame */
+body[data-fleet-view="split"] #panel-2wd .workspace {
+  grid-template-columns: 1fr 1fr !important;
+}
+
+body[data-fleet-view="split"] #panel-2wd .map-panel {
+  grid-column: 1 / -1;
+}
+
+body[data-fleet-view="split"] #panel-2wd .drawer-panel {
+  grid-column: span 1;
+}
+
+@media (max-width: 1120px) {
+  body[data-fleet-view="split"] #panel-2wd .workspace,
+  body[data-fleet-view="2wd"] #panel-2wd .workspace {
+    grid-template-columns: 1fr !important;
+  }
+}
+
+.secondary-btn,
+.ghost-btn,
+.preset-btn {
+  background: #1e293b !important;
+  color: #e2e8f0 !important;
+  border-color: #334155 !important;
+}
+
+.preset-btn.preset-warn {
+  border-color: #f59e0b !important;
+  color: #fcd34d !important;
+  background: rgba(245, 158, 11, 0.15) !important;
+}
+
+#panel-mecanum .slider-group {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  margin-top: 4px;
+}
+
+#panel-mecanum .slider-group label {
+  font-size: 0.75rem;
+  color: #94a3b8;
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+#panel-mecanum .joystick-container {
+  display: flex;
+  justify-content: space-around;
+  align-items: center;
+  gap: 12px;
+  padding: 8px 0 26px;
+}
+
+#panel-mecanum .joystick-zone {
+  width: 130px;
+  height: 130px;
+  background: #070b14;
+  border-radius: 50%;
+  border: 2px dashed #334155;
+  position: relative;
+  touch-action: none;
+  display: flex;
+  justify-content: center;
+  align-items: center;
+}
+
+#panel-mecanum .joystick-knob {
+  width: 44px;
+  height: 44px;
+  background: #38bdf8;
+  border-radius: 50%;
+  position: absolute;
+  pointer-events: none;
+}
+
+input[type="text"],
+input[type="number"],
+input[type="file"],
+select {
+  background: #070b14 !important;
+  color: #f8fafc !important;
+  border-color: #334155 !important;
+}
+
+.mode-btn.active {
+  background: rgba(255, 122, 26, 0.22) !important;
+  border-color: #ff7a1a !important;
+  color: #ffb37b !important;
+}
+
+.action-btn {
+  background: #ff7a1a !important;
+  color: #070b14 !important;
+  font-weight: 700 !important;
+  border-color: #ff9c54 !important;
+}
+
+.tof-cell {
+  color: #0f172a;
+  font-weight: 700;
+}
+

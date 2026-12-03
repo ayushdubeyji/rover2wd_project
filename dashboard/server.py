@@ -16,6 +16,7 @@ import urllib.error
 import urllib.request
 
 from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect
+from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 import uvicorn
@@ -1505,7 +1506,13 @@ def create_dashboard_app(
                     pass
             backend.close()
 
-    app = FastAPI(title="Rover2WD Control Station", lifespan=lifespan)
+    app = FastAPI(title="Aether ROS2 Unified Fleet Control Station", lifespan=lifespan)
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=["*"],
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
     app.state.shared_state = shared_state
     app.state.backend = backend
 
@@ -1546,6 +1553,21 @@ def create_dashboard_app(
         ports = list_rover_serial_ports()
         preferred = find_preferred_rover_serial_port()
         return JSONResponse({"ok": True, "preferred": preferred, "ports": ports})
+
+    @app.get("/api/fleet/config")
+    async def api_fleet_config() -> JSONResponse:
+        return JSONResponse(
+            {
+                "ok": True,
+                "role": "rover2wd",
+                "unified": True,
+                "models": {
+                    "rover2wd": "/static/rover2wd_model.glb",
+                    "mecanum": "/static/rover_model.glb",
+                },
+                "default_mecanum_port": 8090,
+            }
+        )
 
     @app.post("/api/ota")
     async def api_ota_proxy(request: Request) -> JSONResponse:

@@ -53,7 +53,9 @@ inline float rampChannel(float current,
     return current + ((diff > 0.0f) ? decel_step : -decel_step);
   }
   const float accel_sec = fmaxf(0.05f, accel_ramp_ms * 0.001f);
-  const float max_step = (max_cap / accel_sec) * dt;
+  // Two-stage high-current S-curve feathering above 58% duty to prevent LDO/ToF sag
+  const float torque_scale = (fabsf(current) >= 580.0f) ? 0.38f : 1.0f;
+  const float max_step = (max_cap / accel_sec) * dt * torque_scale;
   const float diff = eff_target - current;
   if (fabsf(diff) <= max_step) {
     return eff_target;

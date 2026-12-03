@@ -114,8 +114,12 @@
 
   function connectWebSocket() {
     const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
-    const ws = new WebSocket(`${proto}//${window.location.host}/ws`);
+    const wsUrl = window.FLEET_CONFIG
+      ? window.FLEET_CONFIG.get2wdWsUrl()
+      : `${proto}//${window.location.host}/ws`;
+    const ws = new WebSocket(wsUrl);
     state.ws = ws;
+    window.trigger2wdEstop = () => sendWs({ cmd: "estop" });
 
     ws.addEventListener("open", () => {
       els.connBadge.textContent = "WS CONNECTED";
@@ -193,7 +197,8 @@
   async function refreshSerialPorts() {
     if (!els.serialPortSelect) return;
     try {
-      const resp = await fetch("/api/serial_ports");
+      const apiBase = window.FLEET_CONFIG ? window.FLEET_CONFIG.get2wdHttpBase() : "";
+      const resp = await fetch(`${apiBase}/api/serial_ports`);
       if (!resp.ok) return;
       const data = await resp.json();
       const current = els.serialPortSelect.value;
@@ -382,6 +387,9 @@
       if (els.i2c1MhzToggle) els.i2c1MhzToggle.checked = Boolean(t.tuning.i2c_1mhz);
       if (els.singleEncToggle) els.singleEncToggle.checked = Boolean(t.tuning.single_encoder);
       syncRangeFallbackProgress();
+    }
+    if (typeof window.onRover2wdTelemetry === "function") {
+      window.onRover2wdTelemetry(t);
     }
   }
 
@@ -698,6 +706,9 @@
           sendWs({ cmd: "estop" });
           return;
         }
+        if (window.FLEET_CONFIG && !window.FLEET_CONFIG.shouldControl2wdKeys()) {
+          return;
+        }
         if (!inTextEntry && driveCodes.has(e.code)) {
           e.preventDefault();
           state.keysDown.add(e.code);
@@ -984,10 +995,11 @@
 
       const route = els.otaModeSelect.value;
       const targetHost = (els.otaHostInput.value || "rover2wd.local").trim();
+      const apiBase = window.FLEET_CONFIG ? window.FLEET_CONFIG.get2wdHttpBase() : "";
       const url =
         route === "direct"
           ? `http://${targetHost}/update`
-          : `/api/ota?target=${encodeURIComponent(targetHost)}`;
+          : `${apiBase}/api/ota?target=${encodeURIComponent(targetHost)}`;
 
       const formData = new FormData();
       formData.append("update", file, file.name);

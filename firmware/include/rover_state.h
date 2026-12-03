@@ -84,6 +84,7 @@ void getS3PeerMac(uint8_t out_mac[6]);
 bool isMacNonZero(const uint8_t mac[6]);
 
 void setBrownoutLevel(uint8_t level);
+void raiseBrownoutLevel(uint8_t max_level = 3u);
 uint8_t getBrownoutLevel();
 void decayBrownoutLevel();
 

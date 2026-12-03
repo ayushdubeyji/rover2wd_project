@@ -3,293 +3,751 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-  <meta name="color-scheme" content="light">
-  <title>Rover2WD Control Station</title>
-  <link rel="icon" type="image/svg+xml" href="/assets/rover_icon.svg">
-  <link rel="alternate icon" href="/favicon.ico">
+  <meta name="color-scheme" content="dark">
+  <title>Aether ROS2 Unified Fleet Control Station</title>
+  <link rel="icon" type="image/svg+xml" href="/static/rover_icon.svg">
   <link rel="stylesheet" href="/static/styles.css">
+  <script src="/static/js/three.min.js"></script>
+  <script src="/static/js/meshopt_decoder.js"></script>
+  <script src="/static/js/GLTFLoader.js"></script>
+  <script src="/static/js/OrbitControls.js"></script>
 </head>
-<body>
-  <header class="topbar">
-    <div class="brand-group">
-      <img src="/assets/rover_icon.svg" alt="Rover2WD icon" class="brand-icon" width="38" height="38">
+<body data-fleet-view="split" data-key-focus="2wd">
+  <header class="fleet-shell-bar" aria-label="Unified Fleet Switcher">
+    <div class="fleet-brand">
+      <img src="/static/rover_icon.svg" alt="Fleet icon" width="34" height="34">
       <div>
-        <h1 class="brand-title">Rover2WD Control Station</h1>
-        <div class="status-strip">
-          <span id="connBadge" class="pill pill-offline">DISCONNECTED</span>
-          <span id="runtimeBadge" class="pill pill-neutral">RUNTIME: --</span>
-          <span id="wifiBadge" class="pill pill-neutral">CH --</span>
-          <span id="espnowBadge" class="pill pill-neutral">ESP-NOW: --</span>
-          <span id="batteryBadge" class="pill pill-ok">-- V</span>
-        </div>
+        <h1 class="fleet-brand-title">AETHER ROS2 FLEET COMMAND STATION</h1>
+        <div class="fleet-brand-sub">Unified 2WD + Mecanum Pro 3D Digital Twin · SLAM · Sensor Hub</div>
       </div>
     </div>
 
-    <nav class="mode-bar" aria-label="Drive Mode Selector">
-      <button type="button" class="mode-btn active" data-mode="0">Manual</button>
-      <button type="button" class="mode-btn" data-mode="1">High-Speed S-Curve</button>
-      <button type="button" class="mode-btn" data-mode="2">Semi-Auto (Eyes-Closed)</button>
-      <button type="button" class="mode-btn" data-mode="3">ROS 2 Auto-Nav</button>
-      <button type="button" class="mode-btn" data-mode="5">Table Guard</button>
-    </nav>
+    <div class="fleet-tabs" role="tablist" aria-label="Dashboard View Mode">
+      <button type="button" class="fleet-tab-btn active" data-fleet-tab="split">FLEET SPLIT</button>
+      <button type="button" class="fleet-tab-btn" data-fleet-tab="2wd">ROVER 2WD</button>
+      <button type="button" class="fleet-tab-btn" data-fleet-tab="mecanum">MECANUM PRO</button>
+    </div>
 
-    <div class="safety-group">
-      <div class="runtime-switch" aria-label="Runtime Source Switcher">
-        <select id="runtimeModeSelect" aria-label="Runtime Mode">
-          <option value="sim">SIMULATOR</option>
-          <option value="live">LIVE UDP</option>
-          <option value="serial">COM SERIAL</option>
-        </select>
-        <input type="text" id="liveHostInput" value="rover2wd.local" placeholder="rover2wd.local" aria-label="Rover Host or IP">
-        <select id="serialPortSelect" class="hidden" aria-label="Serial COM Port">
-          <option value="auto">AUTO (COM)</option>
-        </select>
-        <button type="button" id="applyRuntimeBtn" class="ghost-btn">Switch</button>
-      </div>
-      <button type="button" id="drawerToggleBtn" class="secondary-btn" aria-expanded="true" aria-controls="tuningDrawer">
-        Tuning &amp; OTA
-      </button>
-      <button type="button" id="estopBtn" class="estop-btn" title="Shortcut: Spacebar">
-        E-STOP [SPACE]
-      </button>
+    <div class="fleet-tabs" aria-label="WASD Keyboard Target">
+      <button type="button" class="fleet-tab-btn active" data-key-target="2wd">WASD → 2WD</button>
+      <button type="button" class="fleet-tab-btn" data-key-target="mecanum">WASD → MECANUM</button>
+    </div>
+
+    <div class="fleet-endpoints">
+      <span>2WD:</span>
+      <input type="text" id="fleetEndpoint2wd" placeholder="http://localhost:8080" aria-label="Rover2WD Dashboard URL">
+      <span>MEC:</span>
+      <input type="text" id="fleetEndpointMec" placeholder="http://192.168.0.111:8090" aria-label="Mecanum Dashboard URL">
+      <button type="button" id="fleetApplyEndpointsBtn" class="ghost-btn">Connect</button>
+      <button type="button" id="fleetEstopAllBtn" class="fleet-estop-all" title="Emergency stop ALL rovers">E-STOP ALL</button>
     </div>
   </header>
 
-  <main class="workspace" id="workspaceGrid">
-    <section class="panel map-panel" aria-label="Live 2D Occupancy Map">
-      <div class="panel-header">
-        <div class="panel-title-wrap">
-          <h2>Live 2D Arena Map</h2>
-          <span id="poseHud" class="mono-readout">X: 0.00m | Y: 0.00m | Yaw: 0.0°</span>
+  <div class="fleet-main-layout">
+    <!-- ==================== PANEL 1: ROVER 2WD ROS2 & 3D DIGITAL TWIN ==================== -->
+    <section id="panel-2wd" class="fleet-section-frame" aria-label="Rover 2WD Control Station">
+      <header class="topbar">
+        <div class="brand-group">
+          <img src="/static/rover_icon.svg" alt="Rover2WD icon" class="brand-icon" width="36" height="36">
+          <div>
+            <h1 class="brand-title">Rover2WD ROS2 Station</h1>
+            <div class="status-strip">
+              <span id="connBadge" class="pill pill-offline">DISCONNECTED</span>
+              <span id="runtimeBadge" class="pill pill-neutral">RUNTIME: --</span>
+              <span id="wifiBadge" class="pill pill-neutral">CH --</span>
+              <span id="espnowBadge" class="pill pill-neutral">ESP-NOW: --</span>
+              <span id="batteryBadge" class="pill pill-ok">-- V</span>
+            </div>
+          </div>
         </div>
-        <div class="map-toolbar">
-          <label class="inline-select-label" for="mapSourceSelect">
-            Map:
-            <select id="mapSourceSelect">
-              <option value="fallback">Fallback (Bresenham)</option>
-              <option value="slam">slam_toolbox (/map)</option>
-            </select>
-          </label>
-          <button type="button" id="scan360Btn" class="action-btn accent">360° Room Scan</button>
-          <button type="button" id="returnHomeBtn" class="action-btn">Return Home</button>
-          <button type="button" id="zeroOdomBtn" class="ghost-btn" title="Zero Odometry &amp; Trail">Zero Odom</button>
-          <button type="button" id="clearMapBtn" class="ghost-btn" title="Clear Persistent 2D Map Memory">Clear Map</button>
-          <button type="button" id="recenterMapBtn" class="ghost-btn" title="Reset Pan &amp; Zoom">Center</button>
-        </div>
-      </div>
 
-      <div class="canvas-shell">
-        <canvas id="mapCanvas" width="760" height="580"></canvas>
-        <div class="map-overlay-bottom">
-          <span id="mapStatsText" class="mono-subtle">Grid: 200x200 @ 4cm | Click map to send Nav Goal</span>
-          <span id="recoveryStateBadge" class="pill pill-hidden">REC: IDLE</span>
-          <span id="navGoalBadge" class="pill pill-hidden">GOAL: --</span>
+        <nav class="mode-bar" aria-label="Drive Mode Selector">
+          <button type="button" class="mode-btn active" data-mode="0">Manual</button>
+          <button type="button" class="mode-btn" data-mode="1">High-Speed S-Curve</button>
+          <button type="button" class="mode-btn" data-mode="2">Semi-Auto</button>
+          <button type="button" class="mode-btn" data-mode="3">ROS 2 Auto-Nav</button>
+          <button type="button" class="mode-btn" data-mode="5">Table Guard</button>
+        </nav>
+
+        <div class="safety-group">
+          <div class="runtime-switch" aria-label="Runtime Source Switcher">
+            <select id="runtimeModeSelect" aria-label="Runtime Mode">
+              <option value="sim">SIMULATOR</option>
+              <option value="live">LIVE UDP</option>
+              <option value="serial">COM SERIAL</option>
+            </select>
+            <input type="text" id="liveHostInput" value="rover2wd.local" placeholder="rover2wd.local" aria-label="Rover Host or IP">
+            <select id="serialPortSelect" class="hidden" aria-label="Serial COM Port">
+              <option value="auto">AUTO (COM)</option>
+            </select>
+            <button type="button" id="applyRuntimeBtn" class="ghost-btn">Switch</button>
+          </div>
+          <button type="button" id="drawerToggleBtn" class="secondary-btn" aria-expanded="true" aria-controls="tuningDrawer">
+            Tuning &amp; OTA
+          </button>
+          <button type="button" id="estopBtn" class="estop-btn" title="Shortcut: Spacebar">
+            E-STOP [SPACE]
+          </button>
         </div>
-      </div>
+      </header>
+
+      <main class="workspace" id="workspaceGrid">
+        <section class="panel map-panel" aria-label="Live 3D Digital Twin and 2D Occupancy Map">
+          <div class="visual-dual-grid">
+            <div class="twin-2wd-box">
+              <div class="panel-header">
+                <h2>2WD 3D Digital Twin &amp; 64-Ray ToF</h2>
+                <span id="twin2wdStatus" class="pill pill-neutral">LOADING GLB...</span>
+              </div>
+              <div id="twin2wdCanvas"></div>
+              <div class="twin-cam-bar">
+                <button type="button" class="twin-cam-btn active" data-twin2wd-cam="orbit">Orbit</button>
+                <button type="button" class="twin-cam-btn" data-twin2wd-cam="follow">World Follow</button>
+                <button type="button" class="twin-cam-btn" data-twin2wd-cam="top">Top-Down</button>
+                <button type="button" class="twin-cam-btn" data-twin2wd-cam="fpv">Front FPV</button>
+              </div>
+            </div>
+
+            <div>
+              <div class="panel-header">
+                <div class="panel-title-wrap">
+                  <h2>Live 2D Arena Map</h2>
+                  <span id="poseHud" class="mono-readout">X: 0.00m | Y: 0.00m | Yaw: 0.0°</span>
+                </div>
+                <div class="map-toolbar">
+                  <label class="inline-select-label" for="mapSourceSelect">
+                    Map:
+                    <select id="mapSourceSelect">
+                      <option value="fallback">Fallback (Bresenham)</option>
+                      <option value="slam">slam_toolbox (/map)</option>
+                    </select>
+                  </label>
+                  <button type="button" id="scan360Btn" class="action-btn accent">360° Scan</button>
+                  <button type="button" id="returnHomeBtn" class="action-btn">Home</button>
+                  <button type="button" id="zeroOdomBtn" class="ghost-btn" title="Zero Odometry &amp; Trail">Zero</button>
+                  <button type="button" id="clearMapBtn" class="ghost-btn" title="Clear Persistent 2D Map Memory">Clear</button>
+                  <button type="button" id="recenterMapBtn" class="ghost-btn" title="Reset Pan &amp; Zoom">Center</button>
+                </div>
+              </div>
+              <div class="canvas-shell">
+                <canvas id="mapCanvas" width="640" height="440"></canvas>
+                <div class="map-overlay-bottom">
+                  <span id="mapStatsText" class="mono-subtle">Grid: 200x200 @ 4cm | Click map to send Nav Goal</span>
+                  <span id="recoveryStateBadge" class="pill pill-hidden">REC: IDLE</span>
+                  <span id="navGoalBadge" class="pill pill-hidden">GOAL: --</span>
+                </div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <section class="mid-column">
+          <section class="panel tof-panel" aria-label="VL53L5CX Depth Heatmap">
+            <div class="panel-header">
+              <h2>VL53L5CX ToF Depth Matrix</h2>
+              <span id="tofResBadge" class="pill pill-neutral">8x8 mm</span>
+            </div>
+
+            <div class="clearance-cards">
+              <div class="clear-card">
+                <span class="clear-label">LEFT</span>
+                <strong id="clearLeftVal" class="clear-value">-- mm</strong>
+              </div>
+              <div class="clear-card center">
+                <span class="clear-label">CENTER MIN</span>
+                <strong id="clearCenterVal" class="clear-value">-- mm</strong>
+              </div>
+              <div class="clear-card">
+                <span class="clear-label">RIGHT</span>
+                <strong id="clearRightVal" class="clear-value">-- mm</strong>
+              </div>
+              <div class="clear-card" id="clearFrontUsCard">
+                <span class="clear-label">FRONT US (0°)</span>
+                <strong id="clearFrontUsVal" class="clear-value">OPT</strong>
+              </div>
+              <div class="clear-card" id="clearRearCard">
+                <span class="clear-label">REAR US (180°)</span>
+                <strong id="clearRearVal" class="clear-value">OPT</strong>
+              </div>
+            </div>
+
+            <div id="tofHeatmapGrid" class="tof-grid grid-8" role="grid" aria-label="ToF millimeter readings"></div>
+          </section>
+
+          <section class="panel drive-panel" aria-label="Manual and Semi-Auto Drive Controls">
+            <div class="panel-header">
+              <h2>Drive Command Pad</h2>
+              <span id="cmdVelReadout" class="mono-readout">V: 0.00 m/s | W: 0.00 rad/s</span>
+            </div>
+
+            <div class="drive-controls-row">
+              <div id="joystickPad" class="joystick-pad" aria-label="Virtual Joystick">
+                <div class="joystick-crosshair-h"></div>
+                <div class="joystick-crosshair-v"></div>
+                <div id="joystickKnob" class="joystick-knob"></div>
+              </div>
+
+              <div class="key-cluster-wrap">
+                <div class="key-grid" aria-hidden="true">
+                  <span></span>
+                  <kbd id="keyW">W / ↑</kbd>
+                  <span></span>
+                  <kbd id="keyA">A / ←</kbd>
+                  <kbd id="keyS">S / ↓</kbd>
+                  <kbd id="keyD">D / →</kbd>
+                </div>
+                <p class="drive-hint">
+                  Hold WASD / Arrows or drag joystick. Spacebar latches E-STOP immediately.
+                </p>
+                <button type="button" id="clearEstopBtn" class="secondary-btn hidden">Clear E-STOP Latch</button>
+              </div>
+            </div>
+          </section>
+        </section>
+
+        <aside id="tuningDrawer" class="panel drawer-panel" aria-label="Tuning, Telemetry and OTA Drawer">
+          <div class="panel-header">
+            <h2>Tuning &amp; Diagnostics</h2>
+            <span id="seqReadout" class="mono-subtle">SEQ #0</span>
+          </div>
+
+          <div class="drawer-scroll">
+            <div class="control-section">
+              <h3>Runtime Motor &amp; Sensor Tuning</h3>
+
+              <div class="slider-field">
+                <div class="slider-top">
+                  <label for="maxPwmSlider">Max PWM Cap</label>
+                  <span class="pwm-meta-wrap">
+                    <span id="pwmWarnBadge" class="pill pill-warn pill-hidden">BOOST &gt;85%</span>
+                    <output id="maxPwmOut" for="maxPwmSlider">85%</output>
+                  </span>
+                </div>
+                <input type="range" id="maxPwmSlider" min="15" max="95" step="1" value="85">
+                <div class="preset-row">
+                  <button type="button" id="pwmPreset85Btn" class="preset-btn">85% Default</button>
+                  <button type="button" id="pwmPreset95Btn" class="preset-btn preset-warn">95% Boost</button>
+                </div>
+              </div>
+
+              <div class="slider-field">
+                <div class="slider-top">
+                  <label for="scurveKpSlider">S-Curve Gain (Kp)</label>
+                  <output id="scurveKpOut" for="scurveKpSlider">0.85</output>
+                </div>
+                <input type="range" id="scurveKpSlider" min="0.10" max="2.50" step="0.05" value="0.85">
+              </div>
+
+              <div class="slider-field">
+                <div class="slider-top">
+                  <label for="estopDistSlider">E-Stop Dist (mm)</label>
+                  <output id="estopDistOut" for="estopDistSlider">250 mm</output>
+                </div>
+                <input type="range" id="estopDistSlider" min="100" max="800" step="10" value="250">
+              </div>
+
+              <div class="slider-field">
+                <div class="slider-top">
+                  <label for="tofPitchSlider">ToF Pitch Angle</label>
+                  <output id="tofPitchOut" for="tofPitchSlider">0.0°</output>
+                </div>
+                <input type="range" id="tofPitchSlider" min="-25" max="25" step="0.5" value="0">
+              </div>
+
+              <div class="slider-field">
+                <div class="slider-top">
+                  <label for="leftTrimSlider">Left Wheel Trim</label>
+                  <output id="leftTrimOut" for="leftTrimSlider">0%</output>
+                </div>
+                <input type="range" id="leftTrimSlider" min="-30" max="30" step="1" value="0">
+              </div>
+
+              <div class="slider-field">
+                <div class="slider-top">
+                  <label for="rightTrimSlider">Right Wheel Trim</label>
+                  <output id="rightTrimOut" for="rightTrimSlider">0%</output>
+                </div>
+                <input type="range" id="rightTrimSlider" min="-30" max="30" step="1" value="0">
+              </div>
+
+              <div class="compact-num-grid">
+                <label class="num-field" for="wheelTrackInput">
+                  <span>Wheel Track (m)</span>
+                  <input type="number" id="wheelTrackInput" min="0.080" max="0.300" step="0.002" value="0.136">
+                </label>
+                <label class="num-field" for="encSlotsInput">
+                  <span>Encoder Slots</span>
+                  <input type="number" id="encSlotsInput" min="4" max="100" step="1" value="20">
+                </label>
+              </div>
+
+              <div class="checkbox-grid">
+                <label class="checkbox-row" for="invertLeftToggle">
+                  <input type="checkbox" id="invertLeftToggle" class="visually-hidden" checked>
+                  <span>Left Motor Invert</span>
+                </label>
+                <label class="checkbox-row" for="invertRightToggle">
+                  <input type="checkbox" id="invertRightToggle" class="visually-hidden">
+                  <span>Right Motor Invert</span>
+                </label>
+                <label class="checkbox-row" for="magFusionToggle">
+                  <input type="checkbox" id="magFusionToggle" class="visually-hidden">
+                  <span>Magnetometer Fusion</span>
+                </label>
+                <label class="checkbox-row" for="i2c1MhzToggle">
+                  <input type="checkbox" id="i2c1MhzToggle" class="visually-hidden">
+                  <span>1 MHz I2C Bus</span>
+                </label>
+                <label class="checkbox-row" for="singleEncToggle">
+                  <input type="checkbox" id="singleEncToggle" class="visually-hidden">
+                  <span>Single Encoder Mode</span>
+                </label>
+              </div>
+            </div>
+
+            <div class="control-section">
+              <h3>Live Hardware Telemetry</h3>
+              <dl class="telemetry-list">
+                <div><dt>Wi-Fi Channel</dt><dd id="telWifiCh">--</dd></div>
+                <div><dt>ESP-NOW Link</dt><dd id="telEspnow">--</dd></div>
+                <div><dt>Slot Encoders (L / R)</dt><dd id="telEncoders">0 / 0</dd></div>
+                <div><dt>Motor Power (L / R ‰)</dt><dd id="telPwm">0 / 0 ‰</dd></div>
+                <div><dt>IMU R / P / Y</dt><dd id="telImuRpy">0.0° / 0.0° / 0.0°</dd></div>
+                <div><dt>I2C IMU / Mag</dt><dd id="telI2cAddrs">0x68 / 0x0D</dd></div>
+                <div><dt>Ultrasonic (F / R)</dt><dd id="telRearSensor">Optional (None)</dd></div>
+                <div><dt>Battery Rail</dt><dd id="telBattery">7.80 V (7800 mV)</dd></div>
+              </dl>
+            </div>
+
+            <div class="control-section ota-section">
+              <h3>Wireless ESP32 OTA Update</h3>
+              <form id="otaForm" class="ota-form">
+                <label class="ota-field-label" for="otaModeSelect">Upload Route</label>
+                <select id="otaModeSelect">
+                  <option value="proxy">Dashboard Proxy (/api/ota)</option>
+                  <option value="direct">Direct Browser POST</option>
+                </select>
+                <label class="ota-field-label" for="otaHostInput">Target Rover Host</label>
+                <input type="text" id="otaHostInput" value="rover2wd.local" placeholder="rover2wd.local">
+                <label class="ota-field-label" for="otaFileInput">Firmware Binary (.bin)</label>
+                <input type="file" id="otaFileInput" accept=".bin,application/octet-stream">
+                <progress id="otaProgress" max="100" value="0">0%</progress>
+                <button type="submit" id="otaSubmitBtn" class="action-btn full-width">Flash Firmware Over Wi-Fi</button>
+                <p id="otaStatusText" class="mono-subtle">Idle — select compiled ESP32 .bin image.</p>
+              </form>
+            </div>
+          </div>
+        </aside>
+      </main>
     </section>
 
-    <section class="mid-column">
-      <section class="panel tof-panel" aria-label="VL53L5CX Depth Heatmap">
-        <div class="panel-header">
-          <h2>VL53L5CX ToF Depth Matrix</h2>
-          <span id="tofResBadge" class="pill pill-neutral">8x8 mm</span>
+    <!-- ==================== PANEL 2: MECANUM PRO ROS2 & 3D DIGITAL TWIN ==================== -->
+    <section id="panel-mecanum" class="fleet-section-frame" aria-label="Mecanum Pro ROS2 Station">
+    <header>
+        <div class="logo">
+            <span>⚡ MECANUM BOT</span>
         </div>
+        <div id="status-badge" class="badge offline">DISCONNECTED</div>
+    </header>
 
-        <div class="clearance-cards">
-          <div class="clear-card">
-            <span class="clear-label">LEFT</span>
-            <strong id="clearLeftVal" class="clear-value">-- mm</strong>
-          </div>
-          <div class="clear-card center">
-            <span class="clear-label">CENTER MIN</span>
-            <strong id="clearCenterVal" class="clear-value">-- mm</strong>
-          </div>
-          <div class="clear-card">
-            <span class="clear-label">RIGHT</span>
-            <strong id="clearRightVal" class="clear-value">-- mm</strong>
-          </div>
-          <div class="clear-card" id="clearFrontUsCard">
-            <span class="clear-label">FRONT US (0°)</span>
-            <strong id="clearFrontUsVal" class="clear-value">OPT</strong>
-          </div>
-          <div class="clear-card" id="clearRearCard">
-            <span class="clear-label">REAR US (180°)</span>
-            <strong id="clearRearVal" class="clear-value">OPT</strong>
-          </div>
-        </div>
+    <!-- Physical Hardware & Geometric Specifications Bar -->
+    <div id="vehicle-specs-bar" style="display: flex; flex-wrap: wrap; gap: 8px 16px; align-items: center; justify-content: center; background: rgba(15, 23, 42, 0.75); border: 1px solid var(--border); border-radius: 8px; padding: 6px 14px; margin: 0 16px 12px 16px; font-size: 0.72rem; color: #94a3b8; font-family: monospace;">
+        <span><strong style="color: #38bdf8;">Chassis:</strong> 200 × 155 mm</span>
+        <span><strong style="color: #38bdf8;">Wheelbase:</strong> 170 mm</span>
+        <span><strong style="color: #38bdf8;">Track:</strong> 138 mm</span>
+        <span><strong style="color: #38bdf8;">Wheels:</strong> Ø67 × 35.3 mm</span>
+        <span><strong style="color: #38bdf8;">Clearance:</strong> 11 mm</span>
+        <span><strong style="color: #10b981;">Sensors Height:</strong> 94 mm</span>
+        <span><strong style="color: #10b981;">ToF Array:</strong> 5x VL53L0X (FL/FR/RL/RR ±69.6, ±80mm + Pan/Tilt)</span>
+        <span><strong style="color: #f59e0b;">Ultrasonic:</strong> 2x Lateral (L/R ±51.5mm, ±90°)</span>
+        <span><strong style="color: #a855f7;">Controller:</strong> RP2040 DIP-40 + ESP32-C3</span>
+    </div>
 
-        <div id="tofHeatmapGrid" class="tof-grid grid-8" role="grid" aria-label="ToF millimeter readings"></div>
-      </section>
-
-      <section class="panel drive-panel" aria-label="Manual and Semi-Auto Drive Controls">
-        <div class="panel-header">
-          <h2>Drive Command Pad</h2>
-          <span id="cmdVelReadout" class="mono-readout">V: 0.00 m/s | W: 0.00 rad/s</span>
-        </div>
-
-        <div class="drive-controls-row">
-          <div id="joystickPad" class="joystick-pad" aria-label="Virtual Joystick">
-            <div class="joystick-crosshair-h"></div>
-            <div class="joystick-crosshair-v"></div>
-            <div id="joystickKnob" class="joystick-knob"></div>
-          </div>
-
-          <div class="key-cluster-wrap">
-            <div class="key-grid" aria-hidden="true">
-              <span></span>
-              <kbd id="keyW">W / ↑</kbd>
-              <span></span>
-              <kbd id="keyA">A / ←</kbd>
-              <kbd id="keyS">S / ↓</kbd>
-              <kbd id="keyD">D / →</kbd>
+    <main class="dashboard-grid">
+        <!-- Card 1: Driving Mode Selector & Gimbal -->
+        <div class="card">
+            <div class="card-title">
+                <span>Motion Modes</span>
+                <span id="active-mode-label" style="color: var(--accent-green); font-weight: bold;">Holonomic</span>
             </div>
-            <p class="drive-hint">
-              Hold WASD / Arrows or drag joystick. Spacebar latches E-STOP immediately.
-            </p>
-            <button type="button" id="clearEstopBtn" class="secondary-btn hidden">Clear E-STOP Latch</button>
-          </div>
+            <div class="mode-buttons">
+                <button class="btn-mode active" onclick="setMode(1)">1. Holonomic</button>
+                <button class="btn-mode" onclick="setMode(2)">2. Strafe</button>
+                <button class="btn-mode" onclick="setMode(3)">3. Pivot (Tank)</button>
+                <button class="btn-mode" onclick="setMode(4)">4. Diagonal</button>
+                <button class="btn-mode" onclick="setMode(5)">5. Head-Lock</button>
+                <button class="btn-mode" data-mode="7" onclick="setMode(7)" style="border-color: #10b981; color: #10b981;">7. Semi-Auto</button>
+                <button class="btn-mode" data-mode="9" onclick="setMode(9)" style="border-color: #f59e0b; color: #f59e0b;">9. Full Auto (VFH+)</button>
+            </div>
+            <div style="margin-top: 8px; display: flex; justify-content: space-between; align-items: center;">
+                <span style="font-size: 0.78rem; color: #94a3b8;">Crash Protection (5x ToF + 2x Ultrasonic)</span>
+                <button id="btn-crash-prot" onclick="toggleCrashProt()" style="background: rgba(16, 185, 129, 0.2); color: #10b981; border: 1px solid #10b981; padding: 4px 10px; border-radius: 4px; font-size: 0.75rem; font-weight: bold; cursor: pointer;">ON (ALL MODES)</button>
+            </div>
+
+            <!-- Autonomous Navigation Engine State Status -->
+            <div id="autonav-status-card" style="margin-top: 10px; padding: 8px 10px; background: rgba(15, 23, 42, 0.6); border: 1px solid var(--border); border-radius: 6px; display: flex; flex-direction: column; gap: 4px;">
+                <div style="display: flex; justify-content: space-between; align-items: center;">
+                    <span style="font-size: 0.72rem; color: #94a3b8; font-weight: 600; text-transform: uppercase;">Autonomous Nav Engine</span>
+                    <span id="autonav-state-badge" class="badge" style="background: rgba(0, 255, 136, 0.15); color: #00ff88; border: 1px solid #00ff88; font-size: 0.72rem; padding: 2px 8px; font-weight: bold; border-radius: 4px;">CLEAR CRUISE</span>
+                </div>
+                <div id="autonav-state-desc" style="font-size: 0.74rem; color: #cbd5e1; font-family: monospace;">Full corridor clear cruise</div>
+                <div id="autonav-target-heading" style="font-size: 0.70rem; color: #64748b; font-family: monospace;">Target Heading: --°</div>
+            </div>
+
+            <!-- Pan / Tilt Controls -->
+            <div class="card-title" style="margin-top: 10px;">Gimbal Servos</div>
+            <div class="slider-group">
+                <label><span>Pan: GP4</span><span id="pan-val">1500 us</span></label>
+                <input type="range" id="pan-slider" min="1000" max="2000" value="1500" oninput="updateGimbal()">
+            </div>
+            <div class="slider-group">
+                <label><span>Tilt: GP5</span><span id="tilt-val">1500 us</span></label>
+                <input type="range" id="tilt-slider" min="1000" max="2000" value="1500" oninput="updateGimbal()">
+            </div>
         </div>
-      </section>
+
+        
+        <!-- Card 1.5: Dedicated Precision & Finer Controls -->
+        <div class="card">
+            <div class="card-title" style="display: flex; justify-content: space-between; align-items: center;">
+                <span>Precision & Finer Controls</span>
+                <span id="trim-status" style="font-size: 0.72rem; color: var(--accent-green); font-family: monospace;">TRIM BALANCED</span>
+            </div>
+            
+            <!-- Speed Limit Fine Adjustment -->
+            <div class="control-row" style="margin-bottom: 10px;">
+                <label style="display: flex; justify-content: space-between; font-size: 0.78rem;">
+                    <span>Speed Ceiling (Fine 5% Steps):</span>
+                    <span id="speed-limit-val" style="color: var(--accent-green); font-weight: bold;">50%</span>
+                </label>
+                <input type="range" id="speed-limit-slider" min="5" max="100" step="5" value="50" oninput="updateSpeedLimit(this.value); this.blur();">
+            </div>
+
+            <!-- Steering & Strafe Fine Trim -->
+            <div style="background: rgba(15,23,42,0.6); padding: 8px 10px; border-radius: 6px; border: 1px solid var(--border); margin-bottom: 10px;">
+                <div style="font-size: 0.72rem; color: var(--text-dim); margin-bottom: 6px; font-weight: 600; text-transform: uppercase;">Kinematic Trims (-20% .. +20%)</div>
+                <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 8px;">
+                    <div>
+                        <label style="font-size: 0.72rem; display: flex; justify-content: space-between;">
+                            <span>Fwd Trim</span><span id="trim-vx-val" style="color:#38bdf8;">0%</span>
+                        </label>
+                        <input type="range" id="trim-vx" min="-20" max="20" step="1" value="0" style="height:4px;" oninput="updateTrim('vx', this.value); this.blur();">
+                    </div>
+                    <div>
+                        <label style="font-size: 0.72rem; display: flex; justify-content: space-between;">
+                            <span>Strafe Trim</span><span id="trim-vy-val" style="color:#38bdf8;">0%</span>
+                        </label>
+                        <input type="range" id="trim-vy" min="-20" max="20" step="1" value="0" style="height:4px;" oninput="updateTrim('vy', this.value); this.blur();">
+                    </div>
+                </div>
+                <div style="margin-top: 6px;">
+                    <label style="font-size: 0.72rem; display: flex; justify-content: space-between;">
+                        <span>Yaw Trim (Gyro Drift Compensation)</span><span id="trim-vz-val" style="color:#38bdf8;">0%</span>
+                    </label>
+                    <input type="range" id="trim-vz" min="-20" max="20" step="1" value="0" style="height:4px;" oninput="updateTrim('vz', this.value); this.blur();">
+                </div>
+                <div style="display: flex; justify-content: space-between; align-items: center; margin-top: 8px;">
+                    <button onclick="resetTrims()" style="padding: 3px 8px; font-size: 0.7rem; background: #1e293b; color: #94a3b8; border: 1px solid #334155; border-radius: 4px; cursor: pointer;">Zero Trims</button>
+                    <span style="font-size: 0.68rem; color: #64748b;">Keyboard: WASD / Q,E Rotate</span>
+                </div>
+            </div>
+
+            <!-- Micro-Step Nudge Buttons -->
+            <div style="display: flex; gap: 6px; align-items: center; justify-content: space-between; margin-bottom: 10px;">
+                <div style="font-size: 0.72rem; color: var(--text-dim);">Micro-Docking:</div>
+                <div style="display: flex; gap: 4px;">
+                    <button class="mode-btn" style="padding: 4px 10px; font-size: 0.75rem;" onclick="microStep(0, 0.25, 0)">&larr; L</button>
+                    <button class="mode-btn" style="padding: 4px 10px; font-size: 0.75rem;" onclick="microStep(0.25, 0, 0)">&uarr; F</button>
+                    <button class="mode-btn" style="padding: 4px 10px; font-size: 0.75rem;" onclick="microStep(-0.25, 0, 0)">&darr; B</button>
+                    <button class="mode-btn" style="padding: 4px 10px; font-size: 0.75rem;" onclick="microStep(0, -0.25, 0)">&rarr; R</button>
+                </div>
+            </div>
+
+            <!-- Emergency Stop -->
+            <button onclick="triggerEStop()" style="width: 100%; padding: 8px; font-weight: bold; font-size: 0.85rem; letter-spacing: 1px; color: #fff; background: linear-gradient(135deg, #ef4444, #991b1b); border: 1px solid #f87171; border-radius: 6px; cursor: pointer; text-shadow: 0 1px 2px rgba(0,0,0,0.5); box-shadow: 0 2px 8px rgba(239,68,68,0.3);">
+                &#9888; EMERGENCY STOP (SPACE)
+            </button>
+        </div>
+
+        <!-- Card 2: Hardware S3 Controller Telemetry & 2D Gimbal Servos -->
+        <div class="card" id="card-hardware-controls">
+            <div class="card-title" style="display: flex; justify-content: space-between; align-items: center;">
+                <span>Hardware Controller & 2D Gimbal</span>
+                <span id="host-remote-mode-pill" class="badge" style="background: rgba(16, 185, 129, 0.2); color: #10b981; border: 1px solid #10b981; font-size: 0.72rem; padding: 2px 8px; font-weight: bold; border-radius: 4px;">S3: DRIVE MODE</span>
+            </div>
+
+            <!-- Hardware S3 Remote Link & Sensor Status -->
+            <div style="background: rgba(15, 23, 42, 0.7); border: 1px solid var(--border); border-radius: 6px; padding: 8px 10px; margin-bottom: 10px; display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 6px; text-align: center; font-family: monospace; font-size: 0.72rem;">
+                <div>
+                    <div style="color: #64748b; font-size: 0.65rem;">JOYSTICK</div>
+                    <div style="color: #4ade80; font-weight: bold;">ESP-NOW DIRECT</div>
+                </div>
+                <div>
+                    <div style="color: #64748b; font-size: 0.65rem;">ROTARY ENCODER</div>
+                    <div style="color: #38bdf8; font-weight: bold;">MOUSE SCROLL</div>
+                </div>
+                <div>
+                    <div style="color: #64748b; font-size: 0.65rem;">SWITCH / PTT</div>
+                    <div style="color: #f59e0b; font-weight: bold;">MODE / WAKE</div>
+                </div>
+            </div>
+
+            <!-- Interactive 2D Gimbal Touch Canvas & Jog Controls -->
+            <div style="display: flex; gap: 12px; align-items: center; justify-content: space-between;">
+                <div style="position: relative; width: 130px; height: 110px; background: rgba(10, 15, 29, 0.9); border: 1px solid rgba(56, 189, 248, 0.35); border-radius: 8px; overflow: hidden;">
+                    <canvas id="gimbal-2d-canvas" width="130" height="110" style="width: 100%; height: 100%; cursor: crosshair;"></canvas>
+                </div>
+                <div style="flex: 1; display: flex; flex-direction: column; gap: 6px;">
+                    <div style="display: flex; justify-content: space-between; font-family: monospace; font-size: 0.75rem;">
+                        <span style="color: #64748b;">Pan / Tilt:</span>
+                        <span id="gimbal-pos-readout" style="color: #38bdf8; font-weight: bold;">1500 us / 1500 us</span>
+                    </div>
+                    <div style="display: grid; grid-template-columns: repeat(3, 1fr); gap: 4px;">
+                        <button class="mode-btn" style="padding: 4px;" onclick="setGimbalPreset(1500, 1500)">Center</button>
+                        <button class="mode-btn" style="padding: 4px;" onclick="setGimbalPreset(1500, 1250)">Horizon</button>
+                        <button class="mode-btn" style="padding: 4px;" onclick="setGimbalPreset(1500, 1800)">Ground</button>
+                        <button class="mode-btn" style="padding: 4px;" onclick="setGimbalPreset(1150, 1500)">Look L</button>
+                        <button class="mode-btn" style="padding: 4px;" onclick="setGimbalPreset(1850, 1500)">Look R</button>
+                        <button class="mode-btn" style="padding: 4px; background: rgba(239, 68, 68, 0.2); border-color: #ef4444; color: #fca5a5;" onclick="triggerEStop()">E-STOP</button>
+                    </div>
+                </div>
+            </div>
+        </div>
+
+        <!-- Card 3: Live Sensor Readings & Compass -->
+        <div class="card">
+            <div class="card-title">Fused Sensors & Odometry</div>
+            <div class="stats-grid">
+                <div class="stat-box">
+                    <div class="stat-value" id="val-pos" style="color: #4ade80;">X:0.00 Y:0.00m</div>
+                    <div class="stat-label">Live Odometry (X, Y)</div>
+                </div>
+                <div class="stat-box">
+                    <div class="stat-value" id="val-yaw">0.0°</div>
+                    <div class="stat-label">Fused Yaw / Mag</div>
+                </div>
+                <div class="stat-box">
+                    <div class="stat-value" id="val-range">FL:-- FR:-- RL:-- RR:-- | L:-- R:--</div>
+                    <div class="stat-label">Range Sensors (5x ToF + 2x US)</div>
+                </div>
+                <div class="stat-box">
+                    <div class="stat-value" id="val-motors">0, 0, 0, 0</div>
+                    <div class="stat-label">PWM (FL, FR, RL, RR)</div>
+                </div>
+                <div class="stat-box">
+                    <div class="stat-value" id="val-voice" style="color: #00e5ff;">--° (0%)</div>
+                    <div class="stat-label">Voice DOA Azimuth</div>
+                </div>
+                <div class="stat-box">
+                    <div class="stat-value" id="val-radar" style="color: #f59e0b;">CLEAR</div>
+                    <div class="stat-label">HLK-LD2402 Radar</div>
+                </div>
+            </div>
+            <!-- Dual Needle Heading Compass Dial -->
+            <canvas id="compass-canvas"></canvas>
+        </div>
+
+        <!-- Card 3.5: Arducam IMX519 Pan-Tilt Feed & Link HUD -->
+        <div class="card" id="card-pi-cam">
+            <div class="card-title" style="display: flex; justify-content: space-between; align-items: center; cursor: pointer;" onclick="togglePiCamCard()">
+                <div style="display: flex; align-items: center; gap: 8px;">
+                    <span id="picam-status-dot" style="display: inline-block; width: 8px; height: 8px; border-radius: 50%; background: #ef4444; box-shadow: 0 0 8px #ef4444;"></span>
+                    <span>Arducam IMX519 Pan-Tilt Feed & Link</span>
+                </div>
+                <div style="display: flex; align-items: center; gap: 8px;">
+                    <select id="cam-res-select" onclick="event.stopPropagation()" onchange="changeCamResolution(this.value)" style="background: rgba(15,23,42,0.9); color: #38bdf8; border: 1px solid #334155; border-radius: 4px; padding: 2px 6px; font-size: 0.70rem; outline: none; cursor: pointer;">
+                        <option value="640x480">640x480 (VGA 60FPS)</option>
+                        <option value="1280x720" selected>1280x720 (720p HD)</option>
+                        <option value="1920x1080">1920x1080 (1080p FHD)</option>
+                        <option value="2328x1748">2328x1748 (16MP Native)</option>
+                    </select>
+                    <span id="picam-badge" class="badge offline" style="font-size: 0.7rem; padding: 2px 8px;">OFFLINE</span>
+                    <button id="picam-fs-btn" title="Toggle Fullscreen FPV" onclick="togglePiCamFullscreen(event)" style="background: none; border: none; color: var(--text-dim); font-size: 0.85rem; cursor: pointer; padding: 2px 4px;">⛶</button>
+                    <button id="picam-collapse-btn" style="background: none; border: none; color: var(--text-dim); font-size: 0.85rem; cursor: pointer;">▼</button>
+                </div>
+            </div>
+            <div id="picam-body" style="display: flex; flex-direction: column; gap: 10px;">
+                <!-- Stream container -->
+                <div style="position: relative; width: 100%; height: 240px; background: #070a13; border-radius: 8px; overflow: hidden; border: 1px solid var(--border); display: flex; align-items: center; justify-content: center;">
+                    <img id="picam-stream-img" alt="Pi Camera Feed" style="width: 100%; height: 100%; object-fit: contain; display: block;" onerror="handlePiCamError(this)">
+                    <div id="picam-placeholder" style="position: absolute; inset: 0; display: none; flex-direction: column; align-items: center; justify-content: center; background: rgba(11,15,25,0.95); color: #94a3b8; font-size: 0.8rem; gap: 6px;">
+                        <span style="font-size: 1.5rem;">📷</span>
+                        <span>Optical Feed Disconnected</span>
+                        <span style="font-size: 0.7rem; color: #64748b;">Waiting for Pi 3B+ Camera Feed...</span>
+                    </div>
+                    <!-- Live Video Overlay Badges -->
+                    <div style="position: absolute; top: 8px; left: 8px; display: flex; gap: 6px; z-index: 2;">
+                        <span id="picam-fps-badge" style="background: rgba(15,23,42,0.85); border: 1px solid #334155; padding: 2px 6px; border-radius: 4px; font-size: 0.68rem; color: #38bdf8; font-family: monospace;">0.0 FPS</span>
+                        <span id="picam-temp-badge" style="background: rgba(15,23,42,0.85); border: 1px solid #334155; padding: 2px 6px; border-radius: 4px; font-size: 0.68rem; color: #f59e0b; font-family: monospace;">-- °C</span>
+                    </div>
+                </div>
+
+                <!-- 3-Sector Visual Clearance Bars -->
+                <div style="background: rgba(15,23,42,0.6); padding: 8px 10px; border-radius: 6px; border: 1px solid var(--border);">
+                    <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 6px;">
+                        <div style="display: flex; align-items: center; gap: 6px;">
+                            <span style="font-size: 0.72rem; color: var(--text-dim); font-weight: 600; text-transform: uppercase;">Visual Clearance Sectors</span>
+                            <span class="badge" style="background: rgba(56, 189, 248, 0.2); color: #38bdf8; border: 1px solid #38bdf8; font-size: 0.62rem; padding: 1px 5px; border-radius: 4px;">MOUNT: FRONT (0°)</span>
+                        </div>
+                        <span id="picam-heading-sugg" style="font-size: 0.72rem; color: #38bdf8; font-family: monospace;">Clear: 0.0°</span>
+                    </div>
+                    <div style="display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 8px;">
+                        <div>
+                            <div style="display: flex; justify-content: space-between; font-size: 0.7rem; margin-bottom: 2px;">
+                                <span style="color: #94a3b8;">L (+16° L)</span>
+                                <span id="picam-bar-l-val" style="color: #38bdf8; font-family: monospace;">2000mm</span>
+                            </div>
+                            <div style="background: #1e293b; height: 6px; border-radius: 3px; overflow: hidden;">
+                                <div id="picam-bar-l" style="width: 100%; height: 100%; background: #10b981; transition: width 0.15s, background-color 0.15s;"></div>
+                            </div>
+                        </div>
+                        <div>
+                            <div style="display: flex; justify-content: space-between; font-size: 0.7rem; margin-bottom: 2px;">
+                                <span style="color: #94a3b8;">C (0° FWD)</span>
+                                <span id="picam-bar-f-val" style="color: #38bdf8; font-family: monospace;">2000mm</span>
+                            </div>
+                            <div style="background: #1e293b; height: 6px; border-radius: 3px; overflow: hidden;">
+                                <div id="picam-bar-f" style="width: 100%; height: 100%; background: #10b981; transition: width 0.15s, background-color 0.15s;"></div>
+                            </div>
+                        </div>
+                        <div>
+                            <div style="display: flex; justify-content: space-between; font-size: 0.7rem; margin-bottom: 2px;">
+                                <span style="color: #94a3b8;">R (-16° R)</span>
+                                <span id="picam-bar-r-val" style="color: #38bdf8; font-family: monospace;">2000mm</span>
+                            </div>
+                            <div style="background: #1e293b; height: 6px; border-radius: 3px; overflow: hidden;">
+                                <div id="picam-bar-r" style="width: 100%; height: 100%; background: #10b981; transition: width 0.15s, background-color 0.15s;"></div>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+
+                <!-- Hardware Badges & UART counters -->
+                <div style="display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px; text-align: center;">
+                    <div style="background: rgba(15,23,42,0.6); padding: 5px; border-radius: 6px; border: 1px solid var(--border);">
+                        <div style="font-size: 0.65rem; color: var(--text-dim); text-transform: uppercase;">CPU</div>
+                        <div id="picam-hw-cpu" style="font-size: 0.75rem; color: #f3f4f6; font-family: monospace; font-weight: 600;">--%</div>
+                    </div>
+                    <div style="background: rgba(15,23,42,0.6); padding: 5px; border-radius: 6px; border: 1px solid var(--border);">
+                        <div style="font-size: 0.65rem; color: var(--text-dim); text-transform: uppercase;">RAM</div>
+                        <div id="picam-hw-ram" style="font-size: 0.75rem; color: #f3f4f6; font-family: monospace; font-weight: 600;">-- MB</div>
+                    </div>
+                    <div style="background: rgba(15,23,42,0.6); padding: 5px; border-radius: 6px; border: 1px solid var(--border);">
+                        <div style="font-size: 0.65rem; color: var(--text-dim); text-transform: uppercase;">UART TX</div>
+                        <div id="picam-hw-tx" style="font-size: 0.75rem; color: #38bdf8; font-family: monospace; font-weight: 600;">0</div>
+                    </div>
+                    <div style="background: rgba(15,23,42,0.6); padding: 5px; border-radius: 6px; border: 1px solid var(--border);">
+                        <div style="font-size: 0.65rem; color: var(--text-dim); text-transform: uppercase;">UART RX</div>
+                        <div id="picam-hw-rx" style="font-size: 0.75rem; color: #10b981; font-family: monospace; font-weight: 600;">0</div>
+                    </div>
+                </div>
+            </div>
+        </div>
+
+        <!-- Card 3D: Live 3D Rover Digital Twin & Arena Simulator -->
+        <div class="card" style="grid-column: 1 / -1;">
+            <div class="card-title" style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px;">
+                <div style="display: flex; align-items: center; gap: 10px;">
+                    <span style="display: flex; align-items: center; gap: 6px;">
+                        <span style="display: inline-block; width: 8px; height: 8px; border-radius: 50%; background: #38bdf8; box-shadow: 0 0 8px #38bdf8;"></span>
+                        Rover 3D Digital Twin & Arena Simulator
+                    </span>
+                    <span id="model-status" style="font-size: 0.75rem; color: #10b981; font-weight: normal;">Initializing 3D Engine...</span>
+                </div>
+                <div style="display: flex; align-items: center; gap: 6px; flex-wrap: wrap;">
+                    <button id="btn-sim-mode" style="background: rgba(16, 185, 129, 0.2); color: #10b981; border: 1px solid #10b981; padding: 4px 10px; border-radius: 4px; font-size: 0.72rem; cursor: pointer; transition: all 0.2s; font-weight: bold;">🎮 Simulator: ACTIVE</button>
+                    <button id="btn-demo-patrol" style="background: #1e293b; color: #a855f7; border: 1px solid #6b21a8; padding: 4px 10px; border-radius: 4px; font-size: 0.72rem; cursor: pointer; transition: all 0.2s;">✨ Auto-Demo</button>
+                    <button id="btn-cam-mode" style="background: #1e293b; color: #38bdf8; border: 1px solid #334155; padding: 4px 10px; border-radius: 4px; font-size: 0.72rem; cursor: pointer; transition: all 0.2s;">🎥 Chase Cam: OFF</button>
+                    <button id="btn-center-rover" style="background: #1e293b; color: #94a3b8; border: 1px solid #334155; padding: 4px 10px; border-radius: 4px; font-size: 0.72rem; cursor: pointer; transition: all 0.2s;">🎯 Center</button>
+                    <button id="btn-clear-trail" style="background: #1e293b; color: #94a3b8; border: 1px solid #334155; padding: 4px 10px; border-radius: 4px; font-size: 0.72rem; cursor: pointer; transition: all 0.2s;">🧹 Clear Trail</button>
+                    <button id="btn-clear-map" style="background: #1e293b; color: #38bdf8; border: 1px solid #0284c7; padding: 4px 10px; border-radius: 4px; font-size: 0.72rem; cursor: pointer; transition: all 0.2s;">🗺️ Clear Map</button>
+                </div>
+            </div>
+            <div id="rover-3d-container" style="width: 100%; height: 480px; border-radius: 8px; overflow: hidden; background: #070a13; position: relative;">
+                <div style="position: absolute; bottom: 8px; left: 12px; font-size: 0.72rem; color: #64748b; font-family: monospace; pointer-events: none; z-index: 5;">
+                    Orbit: Left Drag · Pan: Right Drag · Zoom: Scroll · Chase: Toggle Above
+                </div>
+                <div id="telemetry-hud-3d" style="position: absolute; top: 10px; right: 12px; font-size: 0.75rem; color: #38bdf8; font-family: monospace; z-index: 5; background: rgba(15,23,42,0.85); padding: 5px 12px; border-radius: 6px; border: 1px solid #1e293b; backdrop-filter: blur(4px);">
+                    <span id="hud-yaw">0.0°</span> | <span id="hud-pos" style="color: #4ade80;">X: 0.00m Y: 0.00m</span> | <span id="hud-map-stats" style="color: #38bdf8;">MAP: 0 walls</span>
+                </div>
+            </div>
+        </div>
+
+        <!-- Card 4: Real-time Live Charts -->
+        <div class="card">
+            <div class="card-title">Telemetry Telemetry Charts</div>
+            
+            <!-- Chart 1: Heading Tracking (IMU Yaw vs Mag Heading) -->
+            <div class="chart-box">
+                <div class="chart-header">
+                    <span>
+                        <span class="legend-dot" style="background: #38bdf8;"></span>Fused Yaw
+                        <span class="legend-dot" style="background: #f59e0b; margin-left: 8px;"></span>Mag Azimuth
+                    </span>
+                    <span id="chart-heading-val">0.0° / 0.0°</span>
+                </div>
+                <canvas id="chart-heading"></canvas>
+            </div>
+
+            <!-- Chart 2: 4-Wheel Motor PWM -->
+            <div class="chart-box">
+                <div class="chart-header">
+                    <span>
+                        <span class="legend-dot" style="background: #10b981;"></span>FL
+                        <span class="legend-dot" style="background: #3b82f6; margin-left: 6px;"></span>FR
+                        <span class="legend-dot" style="background: #f59e0b; margin-left: 6px;"></span>RL
+                        <span class="legend-dot" style="background: #ef4444; margin-left: 6px;"></span>RR
+                    </span>
+                    <span>PWM Output (-255..255)</span>
+                </div>
+                <canvas id="chart-pwm"></canvas>
+            </div>
+
+            <!-- Chart 3: Encoder Tick Rate -->
+            <div class="chart-box">
+                <div class="chart-header">
+                    <span><span class="legend-dot" style="background: #a855f7;"></span>Tick Rate</span>
+                    <span id="chart-tickrate-val">0.0 Hz</span>
+                </div>
+                <canvas id="chart-tickrate"></canvas>
+            </div>
+        </div>
+    </main>
     </section>
+  </div>
 
-    <aside id="tuningDrawer" class="panel drawer-panel" aria-label="Tuning, Telemetry and OTA Drawer">
-      <div class="panel-header">
-        <h2>Tuning &amp; Diagnostics</h2>
-        <span id="seqReadout" class="mono-subtle">SEQ #0</span>
-      </div>
-
-      <div class="drawer-scroll">
-        <div class="control-section">
-          <h3>Runtime Motor &amp; Sensor Tuning</h3>
-
-          <div class="slider-field">
-            <div class="slider-top">
-              <label for="maxPwmSlider">Max PWM Cap</label>
-              <span class="pwm-meta-wrap">
-                <span id="pwmWarnBadge" class="pill pill-warn pill-hidden">BOOST &gt;85%</span>
-                <output id="maxPwmOut" for="maxPwmSlider">85%</output>
-              </span>
+    <!-- Fullscreen FPV Modal with Autonomous State HUD -->
+    <div id="fpv-modal" style="display: none; position: fixed; inset: 0; z-index: 9999; background: #000; flex-direction: column; align-items: center; justify-content: center;">
+        <div id="fpv-hud-overlay" style="position: absolute; top: 16px; left: 16px; z-index: 10000; display: flex; flex-direction: column; gap: 8px; pointer-events: none;">
+            <div style="display: flex; align-items: center; gap: 10px; background: rgba(15, 23, 42, 0.85); backdrop-filter: blur(8px); padding: 6px 14px; border-radius: 8px; border: 1px solid #334155;">
+                <span style="font-size: 0.75rem; font-weight: bold; color: #94a3b8; letter-spacing: 1px;">AUTONAV:</span>
+                <span id="fpv-autonav-badge" style="background: rgba(0, 255, 136, 0.2); color: #00ff88; border: 1px solid #00ff88; padding: 2px 8px; border-radius: 4px; font-size: 0.8rem; font-weight: bold;">CLEAR CRUISE</span>
+                <span id="fpv-autonav-desc" style="font-size: 0.75rem; color: #cbd5e1; font-family: monospace;">Full corridor clear cruise</span>
+                <span class="badge" style="background: rgba(56, 189, 248, 0.2); color: #38bdf8; border: 1px solid #38bdf8; font-size: 0.7rem; padding: 2px 8px; border-radius: 4px; font-weight: bold;">MOUNT: FRONT (0°)</span>
             </div>
-            <input type="range" id="maxPwmSlider" min="15" max="95" step="1" value="85">
-            <div class="preset-row">
-              <button type="button" id="pwmPreset85Btn" class="preset-btn">85% Default</button>
-              <button type="button" id="pwmPreset95Btn" class="preset-btn preset-warn">95% Boost</button>
+            <div style="display: flex; align-items: center; gap: 12px; background: rgba(15, 23, 42, 0.75); padding: 4px 12px; border-radius: 6px; border: 1px solid rgba(51, 65, 85, 0.5); font-family: monospace; font-size: 0.72rem; color: #94a3b8;">
+                <span id="fpv-sensors">Front: --cm | Rear: --cm</span>
+                <span id="fpv-hd">HD: --°</span>
+                <span id="fpv-keys" style="color: #38bdf8;">WASD / ↑↓←→ Drive | Space Stop | Esc Exit</span>
             </div>
-          </div>
-
-          <div class="slider-field">
-            <div class="slider-top">
-              <label for="scurveKpSlider">S-Curve Gain (Kp)</label>
-              <output id="scurveKpOut" for="scurveKpSlider">0.85</output>
-            </div>
-            <input type="range" id="scurveKpSlider" min="0.10" max="2.50" step="0.05" value="0.85">
-          </div>
-
-          <div class="slider-field">
-            <div class="slider-top">
-              <label for="estopDistSlider">E-Stop Dist (mm)</label>
-              <output id="estopDistOut" for="estopDistSlider">250 mm</output>
-            </div>
-            <input type="range" id="estopDistSlider" min="100" max="800" step="10" value="250">
-          </div>
-
-          <div class="slider-field">
-            <div class="slider-top">
-              <label for="tofPitchSlider">ToF Pitch Angle</label>
-              <output id="tofPitchOut" for="tofPitchSlider">0.0°</output>
-            </div>
-            <input type="range" id="tofPitchSlider" min="-25" max="25" step="0.5" value="0">
-          </div>
-
-          <div class="slider-field">
-            <div class="slider-top">
-              <label for="leftTrimSlider">Left Wheel Trim</label>
-              <output id="leftTrimOut" for="leftTrimSlider">0%</output>
-            </div>
-            <input type="range" id="leftTrimSlider" min="-30" max="30" step="1" value="0">
-          </div>
-
-          <div class="slider-field">
-            <div class="slider-top">
-              <label for="rightTrimSlider">Right Wheel Trim</label>
-              <output id="rightTrimOut" for="rightTrimSlider">0%</output>
-            </div>
-            <input type="range" id="rightTrimSlider" min="-30" max="30" step="1" value="0">
-          </div>
-
-          <div class="compact-num-grid">
-            <label class="num-field" for="wheelTrackInput">
-              <span>Wheel Track (m)</span>
-              <input type="number" id="wheelTrackInput" min="0.080" max="0.300" step="0.002" value="0.136">
-            </label>
-            <label class="num-field" for="encSlotsInput">
-              <span>Encoder Slots</span>
-              <input type="number" id="encSlotsInput" min="4" max="100" step="1" value="20">
-            </label>
-          </div>
-
-          <div class="checkbox-grid">
-            <label class="checkbox-row" for="invertLeftToggle">
-              <input type="checkbox" id="invertLeftToggle" class="visually-hidden" checked>
-              <span>Left Motor Invert</span>
-            </label>
-            <label class="checkbox-row" for="invertRightToggle">
-              <input type="checkbox" id="invertRightToggle" class="visually-hidden">
-              <span>Right Motor Invert</span>
-            </label>
-            <label class="checkbox-row" for="magFusionToggle">
-              <input type="checkbox" id="magFusionToggle" class="visually-hidden">
-              <span>Magnetometer Fusion (6-DOF OFF rec.)</span>
-            </label>
-            <label class="checkbox-row" for="i2c1MhzToggle">
-              <input type="checkbox" id="i2c1MhzToggle" class="visually-hidden">
-              <span>1 MHz I2C Bus</span>
-            </label>
-            <label class="checkbox-row" for="singleEncToggle">
-              <input type="checkbox" id="singleEncToggle" class="visually-hidden">
-              <span>Single Encoder Mode</span>
-            </label>
-          </div>
         </div>
-
-        <div class="control-section">
-          <h3>Live Hardware Telemetry</h3>
-          <dl class="telemetry-list">
-            <div><dt>Wi-Fi Channel</dt><dd id="telWifiCh">--</dd></div>
-            <div><dt>ESP-NOW Link</dt><dd id="telEspnow">--</dd></div>
-            <div><dt>Slot Encoders (L / R ticks)</dt><dd id="telEncoders">0 / 0</dd></div>
-            <div><dt>Motor Power (L / R ‰)</dt><dd id="telPwm">0 / 0 ‰</dd></div>
-            <div><dt>IMU Roll / Pitch / Yaw</dt><dd id="telImuRpy">0.0° / 0.0° / 0.0°</dd></div>
-            <div><dt>I2C IMU / Mag</dt><dd id="telI2cAddrs">0x68 / 0x0D</dd></div>
-            <div><dt>Ultrasonic (F 0° / R 180°)</dt><dd id="telRearSensor">Optional (None)</dd></div>
-            <div><dt>Battery Rail</dt><dd id="telBattery">7.80 V (7800 mV)</dd></div>
-          </dl>
+        <!-- Chassis Centerline Reticle (Camera Mounted Front Center 0° => 50%) -->
+        <div id="fpv-reticle" style="position: absolute; inset: 0; pointer-events: none; z-index: 9999;">
+            <!-- True Chassis Forward Centerline & Optical Axis -->
+            <div style="position: absolute; left: 50%; top: 12%; bottom: 12%; width: 2px; border-left: 2px dashed rgba(0, 255, 136, 0.75); transform: translateX(-50%);"></div>
+            <div style="position: absolute; left: 50%; top: 8%; transform: translateX(-50%); background: rgba(15,23,42,0.85); border: 1px solid #00ff88; color: #00ff88; font-size: 0.68rem; font-family: monospace; font-weight: bold; padding: 2px 6px; border-radius: 4px; white-space: nowrap;">▲ CHASSIS NOSE (0° FWD)</div>
+            <div style="position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%); width: 24px; height: 24px; border: 2px solid rgba(0, 255, 136, 0.85); border-radius: 50%;">
+                <div style="position: absolute; left: 50%; top: -6px; bottom: -6px; width: 2px; background: #00ff88; transform: translateX(-50%);"></div>
+                <div style="position: absolute; top: 50%; left: -6px; right: -6px; height: 2px; background: #00ff88; transform: translateY(-50%);"></div>
+            </div>
         </div>
+        <button onclick="togglePiCamFullscreen(event)" style="position: absolute; top: 16px; right: 16px; z-index: 10000; background: rgba(15,23,42,0.85); border: 1px solid #334155; color: #fff; padding: 6px 14px; border-radius: 6px; cursor: pointer; font-size: 0.85rem; font-weight: 500;">✕ Close FPV (Esc)</button>
+        <img id="fpv-stream-img" src="" alt="Fullscreen FPV Stream" style="width: 100%; height: 100%; object-fit: contain; display: block;" onerror="handlePiCamError(this)">
+    </div>
 
-        <div class="control-section ota-section">
-          <h3>Wireless ESP32 OTA Update</h3>
-          <form id="otaForm" class="ota-form">
-            <label class="ota-field-label" for="otaModeSelect">Upload Route</label>
-            <select id="otaModeSelect">
-              <option value="proxy">Dashboard Proxy (/api/ota)</option>
-              <option value="direct">Direct Browser POST (http://rover2wd.local/update)</option>
-            </select>
-
-            <label class="ota-field-label" for="otaHostInput">Target Rover Host</label>
-            <input type="text" id="otaHostInput" value="rover2wd.local" placeholder="rover2wd.local">
-
-            <label class="ota-field-label" for="otaFileInput">Firmware Binary (.bin)</label>
-            <input type="file" id="otaFileInput" accept=".bin,application/octet-stream">
-
-            <progress id="otaProgress" max="100" value="0">0%</progress>
-            <button type="submit" id="otaSubmitBtn" class="action-btn full-width">Flash Firmware Over Wi-Fi</button>
-            <p id="otaStatusText" class="mono-subtle">Idle — select compiled ESP32 .bin image.</p>
-          </form>
-        </div>
-      </div>
-    </aside>
-  </main>
-
+  <script src="/static/fleet_config.js"></script>
   <script src="/static/app.js"></script>
+  <script src="/static/rover2wd_twin.js"></script>
+  <script src="/static/mecanum_twin.js"></script>
 </body>
 </html>

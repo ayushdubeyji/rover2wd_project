@@ -36,10 +36,12 @@ static constexpr uint8_t DRV_DEFAULT_MAX_PWM_PCT = 85u;
 static constexpr uint8_t DRV_HARD_MAX_PWM_PCT = 95u;
 static constexpr uint8_t DRV_AUTO_MAX_PWM_PCT = 58u;
 static constexpr uint16_t DRV_MIN_MOVE_PERMILLE = 260u;
-static constexpr uint32_t DRV_SOFT_START_RAMP_MS = 380u;
+static constexpr uint16_t DRV_TOF_RECOVERY_CAP_PERMILLE = 320u;
+static constexpr uint32_t DRV_SOFT_START_RAMP_MS = 460u;
 static constexpr uint32_t DRV_DECEL_RAMP_MS = 180u;
 static constexpr uint32_t DRV_REVERSE_DEADTIME_MS = 160u;
 static constexpr uint32_t DRV_LAUNCH_STAGGER_MS = 45u;
+static constexpr uint32_t TOF_STALL_TIMEOUT_MS = 1000u;
 
 static constexpr uint8_t PIN_ENC_LEFT_DO = 32;
 static constexpr uint8_t PIN_ENC_RIGHT_DO = 33;

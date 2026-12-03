@@ -25,5 +25,6 @@ void setTargetClockHz(uint32_t hz);
 bool isDeviceSeen();
 bool isUploading();
 uint8_t getDiagFlags();
+uint32_t getDropoutCount();
 
 }  // namespace TofManager

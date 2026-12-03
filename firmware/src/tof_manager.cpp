@@ -23,8 +23,10 @@ volatile bool g_device_seen = false;
 volatile bool g_uploading = false;
 volatile bool g_tof_ok = false;
 bool g_is_4x4 = false;
+bool g_had_healthy_stream = false;
 uint8_t g_init_fail_count = 0;
 uint8_t g_read_fail_count = 0;
+uint32_t g_runtime_dropout_count = 0;
 uint8_t g_resolution = ROVER2WD_TOF_CELLS_8X8;
 uint16_t g_shared_mm[64];
 uint16_t g_shared_col_min[8];
@@ -38,10 +40,42 @@ uint16_t g_shared_min_front = ROVER2WD_TOF_INVALID_MM;
 uint16_t g_shared_left_clear = ROVER2WD_TOF_INVALID_MM;
 uint16_t g_shared_right_clear = ROVER2WD_TOF_INVALID_MM;
 
+uint32_t effectiveWireClock() {
+  if (g_runtime_dropout_count > 0u && g_target_i2c_hz > 250000u) {
+    return (g_runtime_dropout_count >= 2u) ? 150000u : 250000u;
+  }
+  return g_target_i2c_hz;
+}
+
 void restoreTargetWireClock() {
   if (g_wire_ptr == nullptr) return;
   if (g_i2c_mtx != nullptr) xSemaphoreTake(g_i2c_mtx, portMAX_DELAY);
-  g_wire_ptr->setClock(g_target_i2c_hz);
+  g_wire_ptr->setClock(effectiveWireClock());
+  if (g_i2c_mtx != nullptr) xSemaphoreGive(g_i2c_mtx);
+}
+
+void recoverI2cBusLocked() {
+  if (g_wire_ptr == nullptr) return;
+  if (g_i2c_mtx != nullptr) xSemaphoreTake(g_i2c_mtx, portMAX_DELAY);
+  g_wire_ptr->end();
+  pinMode(RoverConfig::PIN_I2C_SDA, INPUT_PULLUP);
+  pinMode(RoverConfig::PIN_I2C_SCL, INPUT_PULLUP);
+  delay(2);
+  if (digitalRead(RoverConfig::PIN_I2C_SDA) == LOW) {
+    pinMode(RoverConfig::PIN_I2C_SCL, OUTPUT);
+    for (int p = 0; p < 9; ++p) {
+      digitalWrite(RoverConfig::PIN_I2C_SCL, LOW);
+      delayMicroseconds(6);
+      digitalWrite(RoverConfig::PIN_I2C_SCL, HIGH);
+      delayMicroseconds(6);
+    }
+    pinMode(RoverConfig::PIN_I2C_SCL, INPUT_PULLUP);
+    delay(1);
+  }
+  g_wire_ptr->setBufferSize(2048);
+  g_wire_ptr->begin(RoverConfig::PIN_I2C_SDA, RoverConfig::PIN_I2C_SCL);
+  g_wire_ptr->setClock(effectiveWireClock());
+  g_wire_ptr->setTimeOut(80);
   if (g_i2c_mtx != nullptr) xSemaphoreGive(g_i2c_mtx);
 }
 
@@ -79,26 +113,35 @@ bool applyProfile(bool use_4x4, bool stop_first) {
 
 bool tryInitImager() {
   if (g_wire_ptr == nullptr) return false;
+  if (g_runtime_dropout_count > 0u || g_init_fail_count > 0u) {
+    recoverI2cBusLocked();
+  }
   pinMode(RoverConfig::PIN_TOF_LPN, OUTPUT);
   digitalWrite(RoverConfig::PIN_TOF_LPN, LOW);
-  vTaskDelay(pdMS_TO_TICKS(15));
+  vTaskDelay(pdMS_TO_TICKS(25));
   digitalWrite(RoverConfig::PIN_TOF_LPN, HIGH);
-  vTaskDelay(pdMS_TO_TICKS(35));
+  vTaskDelay(pdMS_TO_TICKS(45));
 
   if (!i2cDevicePresent(*g_wire_ptr, 0x29)) {
-    g_device_seen = false;
-    return false;
+    recoverI2cBusLocked();
+    if (!i2cDevicePresent(*g_wire_ptr, 0x29)) {
+      g_device_seen = false;
+      return false;
+    }
   }
   g_device_seen = true;
 
   bool clock_changed_for_retry = false;
-  if (g_init_fail_count > 0) {
-    const uint32_t clk = (g_init_fail_count & 1u) ? 100000u : 250000u;
+  if (g_init_fail_count > 0u || g_runtime_dropout_count > 0u) {
+    const uint32_t clk = (g_init_fail_count & 1u) ? 100000u : 200000u;
     if (g_i2c_mtx != nullptr) xSemaphoreTake(g_i2c_mtx, portMAX_DELAY);
     g_wire_ptr->setClock(clk);
     if (g_i2c_mtx != nullptr) xSemaphoreGive(g_i2c_mtx);
     clock_changed_for_retry = true;
-    Serial.printf("[TOF] Retry #%u @ %lu Hz...\n", g_init_fail_count, static_cast<unsigned long>(clk));
+    Serial.printf("[TOF] Re-init (dropouts=%lu retry=%u) @ %lu Hz...\n",
+                  static_cast<unsigned long>(g_runtime_dropout_count),
+                  g_init_fail_count,
+                  static_cast<unsigned long>(clk));
   } else {
     Serial.println("[TOF] 0x29 detected, uploading 84KB ULD firmware...");
   }
@@ -117,7 +160,8 @@ bool tryInitImager() {
                   static_cast<unsigned long>(g_imager.lastError.lastErrorValue));
     return false;
   }
-  g_imager.setWireMaxPacketSize(64);
+  // Short 32-byte I2C transactions resist high-throttle motor switching noise
+  g_imager.setWireMaxPacketSize(32);
   const bool want_4x4 = modeUses4x4(g_req_mode);
   const bool prof_ok = applyProfile(want_4x4, false);
   if (!prof_ok) {
@@ -125,7 +169,13 @@ bool tryInitImager() {
     Serial.println("[TOF] WARN: applyProfile() failed");
     return false;
   }
-  Serial.printf("[TOF] VL53L5CX active! profile=%s\n", want_4x4 ? "4x4@60Hz" : "8x8@15Hz");
+  g_init_fail_count = 0;
+  g_read_fail_count = 0;
+  g_last_frame_ms = millis();
+  g_had_healthy_stream = true;
+  Serial.printf("[TOF] VL53L5CX active! profile=%s clk=%luHz\n",
+                want_4x4 ? "4x4@60Hz" : "8x8@15Hz",
+                static_cast<unsigned long>(effectiveWireClock()));
   return true;
 }
 
@@ -143,12 +193,13 @@ void tofTaskEntry(void*) {
   for (;;) {
     const uint32_t now_ms = millis();
     if (!g_tof_ok) {
-      if ((now_ms - last_retry_ms) >= 2000u) {
+      const uint32_t retry_gap = (g_runtime_dropout_count > 0u && g_init_fail_count == 0u) ? 350u : 1500u;
+      if ((now_ms - last_retry_ms) >= retry_gap) {
         last_retry_ms = now_ms;
         g_tof_ok = tryInitImager();
         if (g_tof_ok) g_last_frame_ms = millis();
       }
-      vTaskDelay(pdMS_TO_TICKS(50));
+      vTaskDelay(pdMS_TO_TICKS(35));
       continue;
     }
 
@@ -195,14 +246,16 @@ void tofTaskEntry(void*) {
         portEXIT_CRITICAL(&g_tof_mux);
       } else {
         ++g_read_fail_count;
-        if (g_read_fail_count >= 12u) {
-          Serial.println("[TOF] WARN: getRangingData repeated failures, re-initializing...");
+        if (g_read_fail_count >= 6u) {
+          Serial.println("[TOF] WARN: getRangingData failures, recovering...");
           g_read_fail_count = 0;
+          if (g_had_healthy_stream) ++g_runtime_dropout_count;
           g_tof_ok = false;
         }
       }
-    } else if ((now_ms - g_last_frame_ms) >= 3500u) {
-      Serial.println("[TOF] WARN: frame timeout (>3.5s), re-initializing...");
+    } else if ((now_ms - g_last_frame_ms) >= RoverConfig::TOF_STALL_TIMEOUT_MS) {
+      Serial.println("[TOF] WARN: ToF brownout/frame stall (>1.0s), recovering...");
+      if (g_had_healthy_stream) ++g_runtime_dropout_count;
       g_tof_ok = false;
     }
 
@@ -262,6 +315,10 @@ bool isUploading() {
 
 uint8_t getDiagFlags() {
   return static_cast<uint8_t>((g_device_seen ? 0x40u : 0x00u) | (g_uploading ? 0x80u : 0x00u));
+}
+
+uint32_t getDropoutCount() {
+  return g_runtime_dropout_count;
 }
 
 }  // namespace TofManager

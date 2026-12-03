@@ -148,6 +148,15 @@ void setBrownoutLevel(uint8_t level) {
   portEXIT_CRITICAL(&g_mux);
 }
 
+void raiseBrownoutLevel(uint8_t max_level) {
+  const uint8_t cap = (max_level > 4u) ? 4u : max_level;
+  portENTER_CRITICAL(&g_mux);
+  if (g_brownout_level < cap) {
+    ++g_brownout_level;
+  }
+  portEXIT_CRITICAL(&g_mux);
+}
+
 uint8_t getBrownoutLevel() {
   uint8_t out;
   portENTER_CRITICAL(&g_mux);

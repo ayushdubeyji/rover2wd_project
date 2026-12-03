@@ -310,6 +310,8 @@ void core1TaskEntry(void*) {
   OdometryFusion::State odom_fusion;
   odom_fusion.reset();
   bool brownout_decayed = false;
+  uint32_t last_tof_dropouts = TofManager::getDropoutCount();
+  uint32_t last_tof_sag_ms = 0;
   float shaped_thr = 0.0f;
   float shaped_str = 0.0f;
 
@@ -405,9 +407,24 @@ void core1TaskEntry(void*) {
       imu_dt_accum_sec = 0.0f;
       if (i2c_mutex != nullptr) xSemaphoreGive(i2c_mutex);
     }
+    const uint32_t tof_dropouts = TofManager::getDropoutCount();
+    if (tof_dropouts != last_tof_dropouts) {
+      last_tof_dropouts = tof_dropouts;
+      last_tof_sag_ms = now_ms;
+      if (abs(applied_left_permille) >= 480 || abs(applied_right_permille) >= 480) {
+        RoverState::raiseBrownoutLevel(3u);
+        Serial.printf("[TOF] Sag under throttle (L=%d R=%d) -> brownout_lvl=%u\n",
+                      applied_left_permille, applied_right_permille, RoverState::getBrownoutLevel());
+      }
+    }
     if (!brownout_decayed && now_ms >= 15000u) {
       RoverState::decayBrownoutLevel();
       brownout_decayed = true;
+    } else if (RoverState::getBrownoutLevel() > 0u &&
+               last_tof_sag_ms != 0u &&
+               (now_ms - last_tof_sag_ms) >= 25000u) {
+      RoverState::decayBrownoutLevel();
+      last_tof_sag_ms = now_ms;
     }
 
     const ImuSample& imu = last_imu;
@@ -952,6 +969,14 @@ void core1TaskEntry(void*) {
     if ((use_auto_pwm_cap || (auto_escape.phase != AutoEscape::Phase::NONE)) &&
         eff_tuning.max_pwm_pct > RoverConfig::DRV_AUTO_MAX_PWM_PCT) {
       eff_tuning.max_pwm_pct = RoverConfig::DRV_AUTO_MAX_PWM_PCT;
+    }
+    if (TofManager::isUploading()) {
+      const int16_t rec_cap = static_cast<int16_t>(RoverConfig::DRV_TOF_RECOVERY_CAP_PERMILLE);
+      target_left = clampPermille(fmaxf(-static_cast<float>(rec_cap), fminf(static_cast<float>(rec_cap), static_cast<float>(target_left))));
+      target_right = clampPermille(fmaxf(-static_cast<float>(rec_cap), fminf(static_cast<float>(rec_cap), static_cast<float>(target_right))));
+      if (eff_tuning.max_pwm_pct > 35u) {
+        eff_tuning.max_pwm_pct = 35u;
+      }
     }
 
     MotorDriver::update(target_left,
