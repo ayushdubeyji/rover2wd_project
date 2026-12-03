@@ -4,7 +4,7 @@ import math
 import time
 from typing import Sequence
 
-from .fallback_mapper import FallbackOccupancyMapper, PoseEkfSE2
+from .fallback_mapper import CorrelativeScanMatcher2D, FallbackOccupancyMapper, PoseEkfSE2
 
 try:
     import rclpy
@@ -58,6 +58,7 @@ class FallbackMapperNode(Node):
             origin_y_m=orig_y,
         )
         self._ekf = PoseEkfSE2()
+        self._scan_matcher = CorrelativeScanMatcher2D()
         self._pose: tuple[float, float, float] | None = None
         self._last_filtered_odom_time = 0.0
         self._last_wheel_time: float | None = None
@@ -119,6 +120,22 @@ class FallbackMapperNode(Node):
         if self._pose is None:
             return
         px, py, pyaw = self._pose
+        if (time.monotonic() - self._last_filtered_odom_time) >= 0.5:
+            mx, my, myaw, matched = self._scan_matcher.match_scan(
+                self._mapper,
+                px,
+                py,
+                pyaw,
+                msg.ranges,
+                float(msg.angle_min),
+                float(msg.angle_increment),
+                float(msg.range_min),
+                float(msg.range_max),
+            )
+            if matched:
+                self._ekf.update_odom_xy(mx, my, r_xy=0.020)
+                px, py, pyaw = self._ekf.update_yaw(myaw, r_yaw=0.010)
+                self._pose = (px, py, pyaw)
         self._mapper.integrate_scan(
             pose_x_m=px,
             pose_y_m=py,

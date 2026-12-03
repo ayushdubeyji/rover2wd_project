@@ -28,6 +28,7 @@ if str(BRIDGE_SRC) not in sys.path:
     sys.path.insert(0, str(BRIDGE_SRC))
 
 from rover2wd_bridge.fallback_mapper import (
+    CorrelativeScanMatcher2D,
     FallbackOccupancyMapper as BresenhamOccupancyMapper,
     PoseEkfSE2,
     wrap_angle_pi,
@@ -35,6 +36,7 @@ from rover2wd_bridge.fallback_mapper import (
 from rover2wd_bridge.mock_rover_sim import MockRoverSim
 from rover2wd_bridge.protocol_codec import (
     AUX_SENS_L0X_REAR,
+    AUX_SENS_US_FRONT,
     AUX_SENS_US_REAR,
     CMD_FLAG_360_SCAN_SPIN,
     CMD_FLAG_ESTOP,
@@ -458,7 +460,9 @@ class StandaloneUdpRuntime:
         self.telem_port = int(telem_port)
 
         self.ekf = PoseEkfSE2()
+        self.scan_matcher = CorrelativeScanMatcher2D()
         self.projector = TofFrustumProjector()
+        self._serial_pause_until = 0.0
         self.mapper = BresenhamOccupancyMapper(
             resolution_m=0.04,
             width_cells=200,
@@ -630,6 +634,20 @@ class StandaloneUdpRuntime:
                 "data": grid_data,
             }
 
+    def release_serial(self, pause_seconds: float = 90.0) -> None:
+        with self._io_lock:
+            self._serial_pause_until = time.monotonic() + max(1.0, float(pause_seconds))
+            if self._serial_conn is not None:
+                try:
+                    self._serial_conn.close()
+                except Exception:
+                    pass
+                self._serial_conn = None
+            with self.state.lock:
+                self.state.serial_port = None
+                if self.state.runtime_mode == "serial_live":
+                    self.state.connected = False
+
     def poll_rx(self) -> None:
         with self._io_lock:
             self._poll_rx_locked()
@@ -640,6 +658,7 @@ class StandaloneUdpRuntime:
             self._auto_serial
             and not self.enable_sim
             and self._serial_conn is None
+            and now >= self._serial_pause_until
             and (now - self._open_monotonic) >= 2.0
             and (self.state.last_rx_monotonic == 0.0 or (now - self.state.last_rx_monotonic) > 2.5)
         ):
@@ -647,7 +666,12 @@ class StandaloneUdpRuntime:
                 self.enable_serial = True
                 self._open_serial_port()
 
-        if self.enable_serial and self._serial_conn is None and (now - self._last_handshake_ts) >= 1.5:
+        if (
+            self.enable_serial
+            and self._serial_conn is None
+            and now >= self._serial_pause_until
+            and (now - self._last_handshake_ts) >= 1.5
+        ):
             self._open_serial_port()
 
         latest_pkt: RoverToPcTelemetry | None = None
@@ -754,6 +778,27 @@ class StandaloneUdpRuntime:
         active_cells = latest_pkt.active_tof_cells()
         proj = self.projector.project(active_cells, tof_resolution=latest_pkt.tof_resolution)
         self._latest_proj = proj
+
+        if (self._scan_integrate_counter & 1) == 0 and not bool(latest_pkt.status_flags & STATUS_360_SPIN_ACTIVE):
+            with self.state.lock:
+                f_us = self.state.side_left_mm if (self.state.aux_sensor_mask & AUX_SENS_US_FRONT) else None
+                r_us = self.state.rear_mm if (self.state.aux_sensor_mask & AUX_SENS_US_REAR) else None
+            mx, my, myaw, matched = self.scan_matcher.match_scan(
+                self.mapper,
+                pose_x,
+                pose_y,
+                pose_yaw,
+                proj.scan_ranges,
+                proj.angle_min,
+                proj.angle_increment,
+                proj.range_min,
+                proj.range_max,
+                front_us_mm=f_us,
+                rear_us_mm=r_us,
+            )
+            if matched:
+                self.ekf.update_odom_xy(mx, my, r_xy=0.020)
+                pose_x, pose_y, pose_yaw = self.ekf.update_yaw(myaw, r_yaw=0.010)
 
         self.mapper.integrate_scan(
             pose_x_m=pose_x,
@@ -1086,6 +1131,7 @@ class StandaloneUdpRuntime:
             self.ekf.reset(0.0, 0.0, 0.0)
             if msg.get("clear_map", False):
                 self.mapper.reset()
+                self.scan_matcher.reset()
                 self._refresh_fallback_grid_state()
             with self.state.lock:
                 self.state.breadcrumbs.clear()
@@ -1098,6 +1144,7 @@ class StandaloneUdpRuntime:
 
         if cmd == "clear_map":
             self.mapper.reset()
+            self.scan_matcher.reset()
             self._refresh_fallback_grid_state()
             with self.state.lock:
                 self.state.breadcrumbs.clear()
@@ -1158,6 +1205,7 @@ class StandaloneUdpRuntime:
                 self._latest_proj = None
                 self.ekf.reset(0.0, 0.0, 0.0)
                 self.mapper.reset()
+                self.scan_matcher.reset()
                 with self.state.lock:
                     self.state.runtime_mode = target_mode
                     self.state.rover_ip = self.rover_ip
@@ -1492,6 +1540,7 @@ def create_dashboard_app(
     auto_serial: bool = True,
     http_port: int = 8080,
     discovery_port: int | None = 14552,
+    vio_ws_url: str | None = None,
 ) -> FastAPI:
     sim_flag = enable_sim or (os.environ.get("ROVER2WD_SIM", "0") == "1")
     serial_flag = bool(serial_port) or (os.environ.get("ROVER2WD_SERIAL", "") != "")
@@ -1569,6 +1618,65 @@ def create_dashboard_app(
             discovery.poll()
             await asyncio.sleep(0.05)
 
+    async def vio_hub_bridge_loop() -> None:
+        if not vio_ws_url:
+            return
+        try:
+            import websockets
+        except ImportError:
+            return
+        bridge_seq = 0
+        last_rover_seq = -1
+        while True:
+            try:
+                async with websockets.connect(vio_ws_url, ping_interval=20, ping_timeout=20) as dst:
+                    while True:
+                        await asyncio.sleep(0.065)
+                        snap = shared_state.snapshot_telemetry()
+                        if not snap.get("connected") or snap.get("seq") == last_rover_seq:
+                            continue
+                        tof_mm = snap.get("tof_mm") or []
+                        if len(tof_mm) not in (16, 64):
+                            continue
+                        last_rover_seq = int(snap["seq"])
+                        bridge_seq += 1
+                        tof_ok = bool(snap.get("status", {}).get("tof_ok", True))
+                        statuses = [5 if (tof_ok and 15 <= d < 3950) else 255 for d in tof_mm]
+                        aux = snap.get("aux_sensors") or {}
+                        mask = int(aux.get("sensor_mask", 0))
+                        f_raw = int(aux.get("front_us_mm", ROVER2WD_TOF_INVALID_MM))
+                        r_raw = int(aux.get("rear_mm", ROVER2WD_TOF_INVALID_MM))
+                        f_us = float(f_raw) if ((mask & AUX_SENS_US_FRONT) and 15 <= f_raw < 3950) else None
+                        r_us = float(r_raw) if ((mask & (AUX_SENS_US_REAR | AUX_SENS_L0X_REAR)) and 15 <= r_raw < 3950) else None
+                        pose = snap.get("pose") or {}
+                        rpy = snap.get("imu_rpy_deg") or {}
+                        vel = snap.get("velocity") or {}
+                        pkt = {
+                            "type": "tof",
+                            "seq": bridge_seq,
+                            "t_sensor_s": time.time(),
+                            "rover_profile": "2wd",
+                            "resolution": len(tof_mm),
+                            "distances_mm": [float(v) for v in tof_mm],
+                            "target_status": statuses,
+                            "front_us_mm": f_us,
+                            "rear_us_mm": r_us,
+                            "onboard_pose": {
+                                "x_m": float(pose.get("x", 0.0)),
+                                "y_m": float(pose.get("y", 0.0)),
+                                "z_m": 0.0,
+                                "roll_deg": float(rpy.get("roll", 0.0)),
+                                "pitch_deg": float(rpy.get("pitch", 0.0)),
+                                "yaw_rad": float(pose.get("yaw", 0.0)),
+                                "omega_z_radps": float(vel.get("angular_radps", 0.0)),
+                            },
+                        }
+                        await dst.send(json.dumps(pkt))
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                await asyncio.sleep(2.0)
+
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
         backend.open()
@@ -1579,6 +1687,8 @@ def create_dashboard_app(
                 tasks.append(asyncio.create_task(standalone_io_loop(), name="standalone_udp_io"))
             tasks.append(asyncio.create_task(ws_broadcast_loop(), name="ws_broadcast"))
             tasks.append(asyncio.create_task(discovery_loop(), name="lan_discovery"))
+            if vio_ws_url:
+                tasks.append(asyncio.create_task(vio_hub_bridge_loop(), name="vio_hub_bridge"))
             yield
         finally:
             for t in tasks:
@@ -1639,6 +1749,12 @@ def create_dashboard_app(
         ports = list_rover_serial_ports()
         preferred = find_preferred_rover_serial_port()
         return JSONResponse({"ok": True, "preferred": preferred, "ports": ports})
+
+    @app.post("/api/serial/release")
+    async def api_serial_release(pause_seconds: float = 90.0) -> JSONResponse:
+        if isinstance(backend, StandaloneUdpRuntime):
+            backend.release_serial(pause_seconds=pause_seconds)
+        return JSONResponse({"ok": True, "paused_seconds": pause_seconds})
 
     @app.get("/api/fleet/config")
     async def api_fleet_config() -> JSONResponse:
@@ -1751,11 +1867,13 @@ def parse_cli_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--serial", nargs="?", const="auto", default=None, help="USB Serial COM port (e.g. COM5 or auto)")
     parser.add_argument("--serial-baud", type=int, default=115200)
     parser.add_argument("--no-auto-serial", action="store_true")
+    parser.add_argument("--vio-ws-url", default="ws://127.0.0.1:8443/ws/tof")
     return parser.parse_args(argv)
 
 
 def main(argv: list[str] | None = None) -> None:
     args = parse_cli_args(argv)
+    vio_url = args.vio_ws_url.strip() if args.vio_ws_url else None
     app = create_dashboard_app(
         rover_ip=args.rover_ip,
         enable_sim=args.sim,
@@ -1767,6 +1885,7 @@ def main(argv: list[str] | None = None) -> None:
         serial_baud=args.serial_baud,
         auto_serial=not args.no_auto_serial,
         http_port=args.port,
+        vio_ws_url=vio_url,
     )
     uvicorn.run(app, host=args.host, port=args.port, log_level="info")
 

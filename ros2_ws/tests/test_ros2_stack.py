@@ -897,6 +897,35 @@ class TestLiveSimAndFallbackMapper(unittest.TestCase):
         )
         self.assertEqual(proc.returncode, 0, msg=proc.stderr)
 
+    def test_correlative_scan_matcher_recovers_pose_drift(self) -> None:
+        from rover2wd_bridge.fallback_mapper import CorrelativeScanMatcher2D
+
+        mapper = FallbackOccupancyMapper()
+        proj = TofFrustumProjector()
+        csm = CorrelativeScanMatcher2D(min_map_occ_cells=6, min_hit_rays=4)
+
+        # Build L-corner walls from true pose (0.0, 0.0, 0.0) and (0.0, 0.0, +pi/2)
+        scan_front = proj.project([1000] * 64, tof_resolution=ROVER2WD_TOF_CELLS_8X8)
+        for _ in range(4):
+            mapper.integrate_scan(0.0, 0.0, 0.0, scan_front.scan_ranges, scan_front.angle_min, scan_front.angle_increment)
+            mapper.integrate_scan(0.0, 0.0, math.pi * 0.5, scan_front.scan_ranges, scan_front.angle_min, scan_front.angle_increment)
+
+        # Perturb prior pose by (+0.04m, -0.04m, +2.5 deg) while sensor actually sees wall from (0.0, 0.0, 0.0)
+        drifted_x, drifted_y, drifted_yaw = 0.04, -0.04, math.radians(2.5)
+        mx, my, myaw, matched = csm.match_scan(
+            mapper,
+            drifted_x,
+            drifted_y,
+            drifted_yaw,
+            scan_front.scan_ranges,
+            scan_front.angle_min,
+            scan_front.angle_increment,
+            front_us_mm=970,
+        )
+        self.assertTrue(matched)
+        self.assertLess(abs(mx), abs(drifted_x) + 1e-4)
+        self.assertLess(abs(myaw), abs(drifted_yaw) + 1e-4)
+
 
 if __name__ == "__main__":
     unittest.main()

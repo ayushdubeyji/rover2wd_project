@@ -878,3 +878,150 @@ class FallbackOccupancyMapper:
         free_cnt = int(np.count_nonzero(occ_vals <= free_thresh))
         occ_cnt = int(np.count_nonzero(occ_vals >= occ_thresh))
         return (unknown_cnt, free_cnt, occ_cnt)
+
+
+class CorrelativeScanMatcher2D:
+    """Lightweight vectorized Olson-style scan-to-map matcher for camera-free onboard SLAM."""
+
+    def __init__(
+        self,
+        max_xy_Window_m: float = 0.08,
+        xy_step_m: float = 0.04,
+        max_yaw_rad: float = 0.0872665,
+        yaw_steps: int = 9,
+        min_hit_rays: int = 4,
+        min_map_occ_cells: int = 16,
+    ) -> None:
+        n_xy = max(1, int(round(max_xy_Window_m / max(0.01, xy_step_m))))
+        offs_1d = np.linspace(-n_xy * xy_step_m, n_xy * xy_step_m, 2 * n_xy + 1, dtype=np.float64)
+        dx_g, dy_g = np.meshgrid(offs_1d, offs_1d, indexing="xy")
+        self._dx = dx_g.ravel()
+        self._dy = dy_g.ravel()
+        self._zero_xy_idx = int(np.argmin(self._dx * self._dx + self._dy * self._dy))
+
+        ys = max(3, int(yaw_steps) | 1)
+        self._dyaw = np.linspace(-float(max_yaw_rad), float(max_yaw_rad), ys, dtype=np.float64)
+        self._zero_yaw_idx = ys // 2
+
+        self._xy_pen = 12.0 * (self._dx * self._dx + self._dy * self._dy)
+        self._yaw_pen = 10.0 * (self._dyaw * self._dyaw)
+
+        self.min_hit_rays = int(min_hit_rays)
+        self.min_map_occ_cells = int(min_map_occ_cells)
+
+        self._cached_version: int = -1
+        self._cached_occ_count: int = 0
+        self._likelihood: np.ndarray | None = None
+
+    def reset(self) -> None:
+        self._cached_version = -1
+        self._cached_occ_count = 0
+        self._likelihood = None
+
+    def _ensure_likelihood_field(self, mapper: FallbackOccupancyMapper) -> bool:
+        if self._cached_version != mapper._version or self._likelihood is None:
+            lo = mapper._log_odds
+            occ_mask = lo > 0.65
+            self._cached_occ_count = int(np.count_nonzero(occ_mask))
+            if self._cached_occ_count < self.min_map_occ_cells:
+                self._cached_version = mapper._version
+                self._likelihood = None
+                return False
+
+            norm_occ = np.clip(lo, 0.0, mapper.log_odds_max) / max(1.0, mapper.log_odds_max)
+            pad = np.pad(norm_occ, 1, mode="constant", constant_values=0.0)
+            by = 0.25 * pad[:-2, :] + 0.50 * pad[1:-1, :] + 0.25 * pad[2:, :]
+            bxy = 0.25 * by[:, :-2] + 0.50 * by[:, 1:-1] + 0.25 * by[:, 2:]
+            self._likelihood = np.maximum(norm_occ, 0.85 * bxy).astype(np.float32, copy=False)
+            self._cached_version = mapper._version
+        return self._likelihood is not None and self._cached_occ_count >= self.min_map_occ_cells
+
+    def match_scan(
+        self,
+        mapper: FallbackOccupancyMapper,
+        prior_x_m: float,
+        prior_y_m: float,
+        prior_yaw_rad: float,
+        ranges: Sequence[float],
+        angle_min_rad: float,
+        angle_increment_rad: float,
+        range_min_m: float = 0.06,
+        range_max_m: float = 3.20,
+        sensor_offset_x_m: float = 0.050,
+        sensor_offset_y_m: float = 0.000,
+        front_us_mm: int | None = None,
+        rear_us_mm: int | None = None,
+    ) -> tuple[float, float, float, bool]:
+        if not self._ensure_likelihood_field(mapper):
+            return (prior_x_m, prior_y_m, prior_yaw_rad, False)
+        assert self._likelihood is not None
+
+        pts_x: list[float] = []
+        pts_y: list[float] = []
+        weights: list[float] = []
+        for idx, raw_r in enumerate(ranges):
+            if math.isnan(raw_r) or math.isinf(raw_r):
+                continue
+            if range_min_m <= raw_r < range_max_m:
+                ang = angle_min_rad + idx * angle_increment_rad
+                pts_x.append(sensor_offset_x_m + raw_r * math.cos(ang))
+                pts_y.append(sensor_offset_y_m + raw_r * math.sin(ang))
+                weights.append(1.0)
+
+        if front_us_mm is not None and 60 <= front_us_mm <= 1600:
+            pts_x.append(0.080 + float(front_us_mm) * 0.001)
+            pts_y.append(0.0)
+            weights.append(0.55)
+        if rear_us_mm is not None and 60 <= rear_us_mm <= 1600:
+            pts_x.append(-0.080 - float(rear_us_mm) * 0.001)
+            pts_y.append(0.0)
+            weights.append(0.55)
+
+        if len(pts_x) < self.min_hit_rays:
+            return (prior_x_m, prior_y_m, prior_yaw_rad, False)
+
+        bx = np.asarray(pts_x, dtype=np.float64)
+        by = np.asarray(pts_y, dtype=np.float64)
+        w = np.asarray(weights, dtype=np.float64)
+        w /= max(1e-6, float(np.sum(w)))
+
+        yaws = prior_yaw_rad + self._dyaw
+        cy = np.cos(yaws)[:, None]
+        sy = np.sin(yaws)[:, None]
+
+        # Shape: (A, N)
+        rx = cy * bx[None, :] - sy * by[None, :] + prior_x_m
+        ry = sy * bx[None, :] + cy * by[None, :] + prior_y_m
+
+        # Shape: (A, T, N)
+        wx = rx[:, None, :] + self._dx[None, :, None]
+        wy = ry[:, None, :] + self._dy[None, :, None]
+
+        inv_res = 1.0 / mapper.resolution_m
+        gx = np.floor((wx - mapper.origin_x_m) * inv_res).astype(np.intp)
+        gy = np.floor((wy - mapper.origin_y_m) * inv_res).astype(np.intp)
+
+        h, wid = self._likelihood.shape
+        inb = (gx >= 0) & (gx < wid) & (gy >= 0) & (gy < h)
+        gx_safe = np.clip(gx, 0, wid - 1)
+        gy_safe = np.clip(gy, 0, h - 1)
+
+        vals = np.where(inb, self._likelihood[gy_safe, gx_safe], 0.0)
+        raw_scores = np.sum(vals * w[None, None, :], axis=2)  # (A, T)
+        reg_scores = raw_scores - self._yaw_pen[:, None] - self._xy_pen[None, :]
+
+        zero_score = float(reg_scores[self._zero_yaw_idx, self._zero_xy_idx])
+        flat_idx = int(np.argmax(reg_scores))
+        a_idx, t_idx = divmod(flat_idx, reg_scores.shape[1])
+        best_score = float(reg_scores[a_idx, t_idx])
+        best_raw = float(raw_scores[a_idx, t_idx])
+
+        if best_raw < 0.35 or (best_score - zero_score) < 0.035:
+            return (prior_x_m, prior_y_m, prior_yaw_rad, False)
+
+        return (
+            float(prior_x_m + self._dx[t_idx]),
+            float(prior_y_m + self._dy[t_idx]),
+            wrap_angle_pi(float(prior_yaw_rad + self._dyaw[a_idx])),
+            True,
+        )
