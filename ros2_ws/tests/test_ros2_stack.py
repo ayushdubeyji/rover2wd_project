@@ -926,6 +926,68 @@ class TestLiveSimAndFallbackMapper(unittest.TestCase):
         self.assertLess(abs(mx), abs(drifted_x) + 1e-4)
         self.assertLess(abs(myaw), abs(drifted_yaw) + 1e-4)
 
+    def test_ferrolho_ransac_svd_flat_square_and_depth_32x32_and_frontier(self) -> None:
+        import numpy as np
+        from pathlib import Path
+        import tempfile
+        from rover2wd_bridge.tof_3d_scanner import RAY_LUT_8X8, Tof3DScanner
+        from rover2wd_bridge.fallback_mapper import FrontierExplorer2D
+
+        scanner = Tof3DScanner()
+        rng = np.random.default_rng(7)
+        # Synthetic L-corner: left 4 cols hit North/Front wall x = 1.10m, right 4 cols hit angled wall
+        mm = []
+        for idx in range(64):
+            c = idx % 8
+            rx, ry, _rz = RAY_LUT_8X8[idx]
+            if c < 4:
+                d_m = 1.10 / max(0.2, rx)
+            else:
+                d_m = 1.45 / max(0.2, (0.707 * rx - 0.707 * ry))
+            noise = float(rng.normal(0.0, 0.008))
+            mm.append(int(round(max(80.0, (d_m + noise) * 1000.0))))
+        # Add 4 bad outlier spikes
+        mm[0] = 350
+        mm[9] = 2800
+        mm[62] = 3999
+
+        for _ in range(3):
+            res = scanner.process_frame(
+                tof_mm=mm,
+                tof_resolution=64,
+                pose_x_m=0.0,
+                pose_y_m=0.0,
+                pose_yaw_rad=0.0,
+                roll_deg=0.0,
+                pitch_deg=0.0,
+                tof_pitch_deg=0.0,
+                linear_vel_mps=0.0,
+                angular_vel_radps=0.0,
+            )
+
+        self.assertGreaterEqual(len(res["live_planes"]), 1)
+        self.assertGreaterEqual(len(scanner.surfel_map.surfels), 1)
+        self.assertEqual(len(res["depth_16x16_mm"]), 256)
+        self.assertIsNotNone(scanner.latest_depth_32x32_m)
+        self.assertEqual(scanner.latest_depth_32x32_m.shape, (32, 32))
+        self.assertLess(res["live_planes"][0]["rms"], 0.03)
+        self.assertEqual(len(res["live_planes"][0]["corners"]), 4)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            glb_p = Path(tmp) / "room.glb"
+            scanner.surfel_map.export_mesh(glb_p, fmt="glb")
+            self.assertTrue(glb_p.exists() and glb_p.stat().st_size > 100)
+
+        # FrontierExplorer2D picks free-adjacent unknown cluster & returns None once map closed
+        mapper = FallbackOccupancyMapper()
+        proj = TofFrustumProjector()
+        explorer = FrontierExplorer2D(min_cluster_cells=3)
+        open_scan = proj.project([2200] * 64, tof_resolution=ROVER2WD_TOF_CELLS_8X8)
+        mapper.integrate_scan(0.0, 0.0, 0.0, open_scan.scan_ranges, open_scan.angle_min, open_scan.angle_increment)
+        nxt = explorer.pick_next_frontier(mapper, 0.0, 0.0)
+        self.assertIsNotNone(nxt)
+        self.assertGreater(nxt[2], 0)
+
 
 if __name__ == "__main__":
     unittest.main()

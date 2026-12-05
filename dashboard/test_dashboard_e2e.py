@@ -477,6 +477,38 @@ class TestDashboardEndToEnd(unittest.TestCase):
             rt.close()
             disc.close()
 
+    def test_07_scene_3d_s3_map_and_auto_map_mode(self) -> None:
+        sys.path.insert(0, str(DASHBOARD_DIR))
+        import struct
+        from fastapi.testclient import TestClient
+        import server
+
+        app = server.create_dashboard_app(enable_sim=True, cmd_port=0, telem_port=0, discovery_port=None, vio_ws_url=None)
+        with TestClient(app) as client:
+            r_map = client.get("/api/s3_map")
+            self.assertEqual(r_map.status_code, 200)
+            blob = r_map.content
+            self.assertEqual(len(blob), 28 + 1024)
+            hdr = struct.unpack("<4sHHhhHhHhhhHH", blob[:28])
+            self.assertEqual(hdr[0], b"S3MP")
+            self.assertEqual((hdr[1], hdr[2]), (64, 64))
+
+            r_glb = client.get("/api/export_3d?fmt=glb")
+            self.assertEqual(r_glb.status_code, 200)
+            self.assertGreater(len(r_glb.content), 100)
+
+            with client.websocket_connect("/ws") as ws:
+                ws.send_text(json.dumps({"cmd": "set_mode", "mode": 6}))
+                got_mode = False
+                for _ in range(30):
+                    msg = json.loads(ws.receive_text())
+                    if msg.get("type") == "telemetry" and msg.get("mode") == 6:
+                        self.assertIn("imu_quat", msg)
+                        self.assertEqual(msg.get("mode_name"), "AUTO_MAP")
+                        got_mode = True
+                        break
+                self.assertTrue(got_mode)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -63,7 +63,8 @@
 
         <nav class="mode-bar" aria-label="Drive Mode Selector">
           <button type="button" class="mode-btn active" data-mode="0">Manual</button>
-          <button type="button" class="mode-btn" data-mode="1">High-Speed S-Curve</button>
+          <button type="button" class="mode-btn" data-mode="1">Auto (S-Curve)</button>
+          <button type="button" class="mode-btn" data-mode="6">Auto Map (3D)</button>
           <button type="button" class="mode-btn" data-mode="2">Semi-Auto</button>
           <button type="button" class="mode-btn" data-mode="3">ROS 2 Auto-Nav</button>
           <button type="button" class="mode-btn" data-mode="5">Table Guard</button>
@@ -101,10 +102,14 @@
               </div>
               <div id="twin2wdCanvas"></div>
               <div class="twin-cam-bar">
-                <button type="button" class="twin-cam-btn active" data-twin2wd-cam="orbit">Orbit</button>
-                <button type="button" class="twin-cam-btn" data-twin2wd-cam="follow">World Follow</button>
+                <button type="button" class="twin-cam-btn active" data-twin2wd-cam="follow">World Follow</button>
+                <button type="button" class="twin-cam-btn" data-twin2wd-cam="orbit">Orbit</button>
                 <button type="button" class="twin-cam-btn" data-twin2wd-cam="top">Top-Down</button>
                 <button type="button" class="twin-cam-btn" data-twin2wd-cam="fpv">Front FPV</button>
+                <button type="button" id="btnTwinFlatSq" class="twin-cam-btn active" title="Ferrolho RANSAC+SVD Flat Squares">Flat Sq</button>
+                <button type="button" id="btnTwinSurfel" class="twin-cam-btn active" title="Persistent 3D Planar Surfel Room Map">3D Map</button>
+                <button type="button" id="btnTwinDepthMesh" class="twin-cam-btn active" title="32x32 Plane-Guided Smooth Depth Surface">Depth Mesh</button>
+                <a href="/api/export_3d?fmt=glb" download="rover2wd_room_3d.glb" class="twin-cam-btn" style="text-decoration:none">Export GLB</a>
               </div>
             </div>
 

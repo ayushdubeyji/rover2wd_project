@@ -25,6 +25,7 @@ class RoverMode(IntEnum):
     MODE_ROS2_NAV = 3
     MODE_BENCH_TEST = 4
     MODE_TABLE = 5
+    MODE_AUTO_MAP = 6
     MODE_ESTOP = 255
 
 
@@ -34,6 +35,7 @@ MODE_SEMI_AUTO_ASSIST = int(RoverMode.MODE_SEMI_AUTO_ASSIST)
 MODE_ROS2_NAV = int(RoverMode.MODE_ROS2_NAV)
 MODE_BENCH_TEST = int(RoverMode.MODE_BENCH_TEST)
 MODE_TABLE = int(RoverMode.MODE_TABLE)
+MODE_AUTO_MAP = int(RoverMode.MODE_AUTO_MAP)
 MODE_ESTOP = int(RoverMode.MODE_ESTOP)
 
 

@@ -487,6 +487,27 @@ class FallbackOccupancyMapper:
             self._add_log_odds(gx, gy, self.log_odds_hit * 1.6)
         self._version += 1
 
+    def integrate_wall_segment(
+        self,
+        x0_m: float,
+        y0_m: float,
+        x1_m: float,
+        y1_m: float,
+        weight: float = 0.55,
+    ) -> None:
+        """Reinforce crisp 2D wall cells from a Ferrolho-fitted vertical 3D wall plane."""
+        self.ensure_world_bounds(
+            min(x0_m, x1_m) - 0.25,
+            min(y0_m, y1_m) - 0.25,
+            max(x0_m, x1_m) + 0.25,
+            max(y0_m, y1_m) + 0.25,
+        )
+        gx0, gy0 = self.world_to_grid(x0_m, y0_m)
+        gx1, gy1 = self.world_to_grid(x1_m, y1_m)
+        for cx, cy in bresenham_line(gx0, gy0, gx1, gy1):
+            self._add_log_odds(cx, cy, self.log_odds_hit * weight)
+        self._version += 1
+
     def _integrate_short_cone(
         self,
         pose_x_m: float,
@@ -1025,3 +1046,104 @@ class CorrelativeScanMatcher2D:
             wrap_angle_pi(float(prior_yaw_rad + self._dyaw[a_idx])),
             True,
         )
+
+
+class FrontierExplorer2D:
+    """Active frontier detector for MODE_AUTO_MAP: finds best reachable free-unknown boundary."""
+
+    def __init__(self, min_cluster_cells: int = 4, failed_radius_m: float = 0.32) -> None:
+        self.min_cluster_cells = int(min_cluster_cells)
+        self.failed_radius_m = float(failed_radius_m)
+        self._failed_goals: list[tuple[float, float]] = []
+
+    def reset(self) -> None:
+        self._failed_goals.clear()
+
+    def mark_failed(self, gx_m: float, gy_m: float) -> None:
+        self._failed_goals.append((float(gx_m), float(gy_m)))
+        if len(self._failed_goals) > 64:
+            self._failed_goals.pop(0)
+
+    def _compute_frontier_mask(self, mapper: FallbackOccupancyMapper) -> np.ndarray | None:
+        obs = mapper._observed
+        if not np.any(obs):
+            return None
+        free = obs & (mapper._log_odds <= -0.55)
+        unknown = ~obs
+        if not np.any(free) or not np.any(unknown):
+            return None
+
+        adj_unk = np.zeros_like(free)
+        adj_unk[1:, :] |= unknown[:-1, :]
+        adj_unk[:-1, :] |= unknown[1:, :]
+        adj_unk[:, 1:] |= unknown[:, :-1]
+        adj_unk[:, :-1] |= unknown[:, 1:]
+
+        occ = obs & (mapper._log_odds >= 0.45)
+        near_occ = occ.copy()
+        near_occ[1:, :] |= occ[:-1, :]
+        near_occ[:-1, :] |= occ[1:, :]
+        near_occ[:, 1:] |= occ[:, :-1]
+        near_occ[:, :-1] |= occ[:, 1:]
+
+        return free & adj_unk & (~near_occ)
+
+    def frontier_mask(self, mapper: FallbackOccupancyMapper) -> np.ndarray | None:
+        return self._compute_frontier_mask(mapper)
+
+    def pick_next_frontier(
+        self,
+        mapper: FallbackOccupancyMapper,
+        rover_x_m: float,
+        rover_y_m: float,
+    ) -> tuple[float, float, int] | None:
+        frontier_mask = self._compute_frontier_mask(mapper)
+        if frontier_mask is None:
+            return None
+        ys, xs = np.nonzero(frontier_mask)
+        if xs.size == 0:
+            return None
+
+        h, w = frontier_mask.shape
+        visited = np.zeros((h, w), dtype=bool)
+        clusters: list[tuple[float, float, int]] = []
+        for idx in range(int(xs.size)):
+            sx, sy = int(xs[idx]), int(ys[idx])
+            if visited[sy, sx]:
+                continue
+            q = [(sx, sy)]
+            visited[sy, sx] = True
+            sum_x = 0.0
+            sum_y = 0.0
+            cnt = 0
+            while q:
+                cx, cy = q.pop()
+                wx, wy = mapper.grid_to_world(cx, cy)
+                sum_x += wx
+                sum_y += wy
+                cnt += 1
+                for nx, ny in ((cx + 1, cy), (cx - 1, cy), (cx, cy + 1), (cx, cy - 1)):
+                    if 0 <= nx < w and 0 <= ny < h and not visited[ny, nx] and frontier_mask[ny, nx]:
+                        visited[ny, nx] = True
+                        q.append((nx, ny))
+            if cnt >= self.min_cluster_cells:
+                mx, my = sum_x / cnt, sum_y / cnt
+                if any(math.hypot(mx - fx, my - fy) < self.failed_radius_m for fx, fy in self._failed_goals):
+                    continue
+                clusters.append((mx, my, cnt))
+
+        if not clusters:
+            return None
+
+        best_score = -1e9
+        best_pt = (clusters[0][0], clusters[0][1])
+        for mx, my, cnt in clusters:
+            dist = math.hypot(mx - rover_x_m, my - rover_y_m)
+            if dist < 0.22:
+                continue
+            score = min(float(cnt), 45.0) / (dist + 0.65)
+            if score > best_score:
+                best_score = score
+                best_pt = (mx, my)
+
+        return (best_pt[0], best_pt[1], len(clusters))

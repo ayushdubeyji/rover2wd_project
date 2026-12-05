@@ -17,8 +17,9 @@ import urllib.request
 
 from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
+import numpy as np
 import uvicorn
 
 DASHBOARD_DIR = Path(__file__).resolve().parent
@@ -30,6 +31,7 @@ if str(BRIDGE_SRC) not in sys.path:
 from rover2wd_bridge.fallback_mapper import (
     CorrelativeScanMatcher2D,
     FallbackOccupancyMapper as BresenhamOccupancyMapper,
+    FrontierExplorer2D,
     PoseEkfSE2,
     wrap_angle_pi,
 )
@@ -41,6 +43,7 @@ from rover2wd_bridge.protocol_codec import (
     CMD_FLAG_360_SCAN_SPIN,
     CMD_FLAG_ESTOP,
     CMD_FLAG_ZERO_ODOM,
+    MODE_AUTO_MAP,
     MODE_BENCH_TEST,
     MODE_ESTOP,
     MODE_HIGH_SPEED_SCURVE,
@@ -80,6 +83,7 @@ from rover2wd_bridge.serial_transport import (
     open_rover_serial,
 )
 from rover2wd_bridge.tof_processing import TofFrustumProjector, TofProjectionResult
+from rover2wd_bridge.tof_3d_scanner import Tof3DScanner
 from rover2wd_bridge.udp_bridge_node import FallbackReturnHomeController, tuning_json_to_packet
 
 try:
@@ -113,6 +117,7 @@ MODE_NAMES: dict[int, str] = {
     MODE_ROS2_NAV: "ROS2_NAV",
     MODE_BENCH_TEST: "BENCH_TEST",
     MODE_TABLE: "TABLE",
+    MODE_AUTO_MAP: "AUTO_MAP",
     MODE_ESTOP: "ESTOP",
 }
 
@@ -127,6 +132,8 @@ MODE_NAME_TO_ID: dict[str, int] = {
     "AUTO_NAV": MODE_ROS2_NAV,
     "BENCH_TEST": MODE_BENCH_TEST,
     "TABLE": MODE_TABLE,
+    "AUTO_MAP": MODE_AUTO_MAP,
+    "MAP": MODE_AUTO_MAP,
     "ESTOP": MODE_ESTOP,
 }
 
@@ -220,6 +227,8 @@ class SharedDashboardState:
         self.imu_roll_deg = 0.0
         self.imu_pitch_deg = 0.0
         self.imu_yaw_deg = 0.0
+        self.imu_quat = (1.0, 0.0, 0.0, 0.0)
+        self.surfel_count = 0
         self.battery_mv = 7800
         self.imu_addr = "0x68"
         self.mag_addr = "0x0D"
@@ -304,6 +313,13 @@ class SharedDashboardState:
                     "pitch": round(self.imu_pitch_deg, 2),
                     "yaw": round(self.imu_yaw_deg, 2),
                 },
+                "imu_quat": {
+                    "w": round(self.imu_quat[0], 5),
+                    "x": round(self.imu_quat[1], 5),
+                    "y": round(self.imu_quat[2], 5),
+                    "z": round(self.imu_quat[3], 5),
+                },
+                "surfel_count": self.surfel_count,
                 "battery_mv": self.battery_mv,
                 "imu_addr": self.imu_addr,
                 "mag_addr": self.mag_addr,
@@ -461,6 +477,10 @@ class StandaloneUdpRuntime:
 
         self.ekf = PoseEkfSE2()
         self.scan_matcher = CorrelativeScanMatcher2D()
+        self.scanner_3d = Tof3DScanner()
+        self.frontier_explorer = FrontierExplorer2D()
+        self._auto_map_dwell_until = 0.0
+        self._auto_map_complete = False
         self.projector = TofFrustumProjector()
         self._serial_pause_until = 0.0
         self.mapper = BresenhamOccupancyMapper(
@@ -812,6 +832,23 @@ class StandaloneUdpRuntime:
             range_min_m=proj.range_min,
             range_max_m=proj.range_max,
         )
+        tof_pitch_cur = self.state.tuning.tof_pitch_deg
+        scan3d_res = self.scanner_3d.process_frame(
+            tof_mm=active_cells,
+            tof_resolution=latest_pkt.tof_resolution,
+            pose_x_m=pose_x,
+            pose_y_m=pose_y,
+            pose_yaw_rad=pose_yaw,
+            roll_deg=math.degrees(roll_rad),
+            pitch_deg=math.degrees(pitch_rad),
+            tof_pitch_deg=tof_pitch_cur,
+            linear_vel_mps=latest_pkt.linear_vel_mps,
+            angular_vel_radps=latest_pkt.angular_vel_radps,
+            fuse_into_map=not bool(latest_pkt.status_flags & STATUS_360_SPIN_ACTIVE),
+        )
+        for x0, y0, x1, y1 in scan3d_res.get("wall_segments", ()):
+            self.mapper.integrate_wall_segment(x0, y0, x1, y1, weight=0.45)
+
         self._scan_integrate_counter += 1
         if self._scan_integrate_counter % 5 == 0:
             self._refresh_fallback_grid_state()
@@ -851,6 +888,8 @@ class StandaloneUdpRuntime:
             self.state.imu_roll_deg = math.degrees(roll_rad)
             self.state.imu_pitch_deg = math.degrees(pitch_rad)
             self.state.imu_yaw_deg = math.degrees(quat_yaw_rad)
+            self.state.imu_quat = (latest_pkt.quat_w, latest_pkt.quat_x, latest_pkt.quat_y, latest_pkt.quat_z)
+            self.state.surfel_count = len(self.scanner_3d.surfel_map.surfels)
             self.state.battery_mv = latest_pkt.battery_mv
             self.state.imu_addr = f"0x{latest_pkt.imu_i2c_addr:02X}"
             self.state.mag_addr = f"0x{latest_pkt.mag_i2c_addr:02X}"
@@ -952,6 +991,47 @@ class StandaloneUdpRuntime:
                     lin_v = (thr_pm / 1000.0) * MAX_LINEAR_VEL_MPS
                     ang_w = (str_pm / 1000.0) * MAX_ANGULAR_VEL_RADPS
                     should_send = True
+                elif mode == MODE_AUTO_MAP and link_alive:
+                    if self.goal_ctrl.active:
+                        lin_v, ang_w, arrived = self.goal_ctrl.compute_cmd(
+                            px,
+                            py,
+                            pyaw,
+                            self._latest_proj,
+                            mapper=self.mapper,
+                            front_us_mm=front_us_mm,
+                            rear_mm=rear_mm,
+                            aux_sensor_mask=aux_mask,
+                            cliff_mask=cliff_mask,
+                            emergency_stop_mm=estop_mm,
+                            now_s=now,
+                            linear_vel_mps=lin_meas,
+                            angular_vel_radps=ang_meas,
+                            accel_x_mps2=ax_meas,
+                            accel_y_mps2=ay_meas,
+                            gyro_z_radps=gz_meas,
+                        )
+                        lin_v = max(-0.22, min(0.24, lin_v))
+                        ang_w = max(-0.50, min(0.50, ang_w))
+                        should_send = True
+                        if arrived:
+                            clear_goal = True
+                            self._auto_map_dwell_until = now + 0.55
+                            self._trailing_stop_packets = 2
+                    elif not self._auto_map_complete and now >= self._auto_map_dwell_until:
+                        nxt = self.frontier_explorer.pick_next_frontier(self.mapper, px, py)
+                        if nxt is not None:
+                            fx, fy, _rem = nxt
+                            self.goal_ctrl.start(fx, fy, goal_yaw_rad=None, is_return_home=False)
+                            with self.state.lock:
+                                self.state.nav_goal = {"x": round(fx, 3), "y": round(fy, 3), "source": "frontier"}
+                        else:
+                            self._auto_map_complete = True
+                            if math.hypot(px, py) > 0.15:
+                                self.goal_ctrl.start(0.0, 0.0, goal_yaw_rad=0.0, is_return_home=True)
+                                with self.state.lock:
+                                    self.state.nav_goal = {"x": 0.0, "y": 0.0, "source": "map_complete"}
+                        should_send = True
                 elif driving_active:
                     lin_v, ang_w = self._manual_vel
                     thr_pm, str_pm = self._manual_permille
@@ -1010,9 +1090,12 @@ class StandaloneUdpRuntime:
                 else:
                     self._estop_latched = False
                     self._desired_mode = mode_val
-                    if mode_val != MODE_ROS2_NAV:
+                    if mode_val not in (MODE_ROS2_NAV, MODE_AUTO_MAP):
                         self.goal_ctrl.cancel()
-            if mode_val != MODE_ROS2_NAV:
+                    if mode_val == MODE_AUTO_MAP:
+                        self._auto_map_complete = False
+                        self._auto_map_dwell_until = time.monotonic() + 0.45
+            if mode_val not in (MODE_ROS2_NAV, MODE_AUTO_MAP):
                 with self.state.lock:
                     self.state.nav_goal = None
             self.transmit_tick()
@@ -1143,6 +1226,9 @@ class StandaloneUdpRuntime:
             if msg.get("clear_map", False):
                 self.mapper.reset()
                 self.scan_matcher.reset()
+                self.scanner_3d.reset()
+                self.frontier_explorer.reset()
+                self._auto_map_complete = False
                 self._refresh_fallback_grid_state()
             with self.state.lock:
                 self.state.breadcrumbs.clear()
@@ -1156,6 +1242,9 @@ class StandaloneUdpRuntime:
         if cmd == "clear_map":
             self.mapper.reset()
             self.scan_matcher.reset()
+            self.scanner_3d.reset()
+            self.frontier_explorer.reset()
+            self._auto_map_complete = False
             self._refresh_fallback_grid_state()
             with self.state.lock:
                 self.state.breadcrumbs.clear()
@@ -1217,6 +1306,9 @@ class StandaloneUdpRuntime:
                 self.ekf.reset(0.0, 0.0, 0.0)
                 self.mapper.reset()
                 self.scan_matcher.reset()
+                self.scanner_3d.reset()
+                self.frontier_explorer.reset()
+                self._auto_map_complete = False
                 with self.state.lock:
                     self.state.runtime_mode = target_mode
                     self.state.rover_ip = self.rover_ip
@@ -1600,6 +1692,114 @@ def create_dashboard_app(
                 backend.transmit_tick()
             await asyncio.sleep(0.015)
 
+    def build_s3_map_blob() -> bytes:
+        snap = shared_state.snapshot_telemetry()
+        px_mm = max(-32767, min(32767, int(round(snap["pose"]["x"] * 1000.0))))
+        py_mm = max(-32767, min(32767, int(round(snap["pose"]["y"] * 1000.0))))
+        yaw_cdeg = max(-32767, min(32767, int(round(snap["pose"]["yaw_deg"] * 100.0))))
+        surfel_cnt = min(65535, int(snap.get("surfel_count", 0)))
+
+        if isinstance(backend, StandaloneUdpRuntime):
+            m = backend.mapper
+            obs = m._observed
+            lo = m._log_odds
+            h, w = lo.shape
+            ox_m = m.origin_x_m
+            oy_m = m.origin_y_m
+            res_m = m.resolution_m
+            f_mask = backend.frontier_explorer.frontier_mask(m)
+            _, free_cnt, occ_cnt = m.count_cell_states()
+        else:
+            raw_map = shared_state.snapshot_map()
+            w = max(1, int(raw_map.get("width", 200)))
+            h = max(1, int(raw_map.get("height", 200)))
+            ox_m = float(raw_map.get("origin", {}).get("x", -4.0))
+            oy_m = float(raw_map.get("origin", {}).get("y", -4.0))
+            res_m = float(raw_map.get("resolution", 0.04))
+            arr = np.asarray(raw_map.get("data", [-1] * (w * h)), dtype=np.int16).reshape(h, w)
+            obs = arr >= 0
+            lo = np.where(arr >= 65, 1.0, np.where((arr >= 0) & (arr <= 35), -1.0, 0.0)).astype(np.float32)
+            f_mask = None
+            free_cnt = int(np.count_nonzero((arr >= 0) & (arr <= 35)))
+            occ_cnt = int(np.count_nonzero(arr >= 65))
+
+        # Encode occupancy state grid: 0=unknown, 1=free, 2=occupied, 3=frontier
+        enc = np.zeros((h, w), dtype=np.uint8)
+        enc[obs & (lo <= -0.25)] = 1
+        enc[obs & (lo >= 0.45)] = 2
+        if f_mask is not None:
+            enc[f_mask & (enc != 2)] = 3
+
+        ys, xs = np.nonzero(obs)
+        if xs.size > 0:
+            x0, x1 = int(np.min(xs)), int(np.max(xs))
+            y0, y1 = int(np.min(ys)), int(np.max(ys))
+            # Pad bounds slightly while preserving square FOV around explored arena + rover
+            cx = (x0 + x1) // 2
+            cy = (y0 + y1) // 2
+            span = max(64, max(x1 - x0 + 12, y1 - y0 + 12))
+            hx0 = cx - span // 2
+            hy0 = cy - span // 2
+        else:
+            span = 64
+            hx0 = max(0, (w - span) // 2)
+            hy0 = max(0, (h - span) // 2)
+
+        hx0 = max(0, min(w - 1, hx0))
+        hy0 = max(0, min(h - 1, hy0))
+        hx1 = max(hx0 + 1, min(w, hx0 + span))
+        hy1 = max(hy0 + 1, min(h, hy0 + span))
+        crop = enc[hy0:hy1, hx0:hx1]
+        sub_h, sub_w = crop.shape
+
+        # Downsample 64x64 preserving occupied(2) > frontier(3) > free(1) > unknown(0)
+        iy = np.clip((np.arange(64) * sub_h) // 64, 0, sub_h - 1)
+        ix = np.clip((np.arange(64) * sub_w) // 64, 0, sub_w - 1)
+        sampled = crop[iy[:, None], ix[None, :]]
+        # Also catch thin walls in block max
+        if sub_h > 64 or sub_w > 64:
+            for r in range(64):
+                r0 = (r * sub_h) // 64
+                r1 = max(r0 + 1, ((r + 1) * sub_h) // 64)
+                for c in range(64):
+                    c0 = (c * sub_w) // 64
+                    c1 = max(c0 + 1, ((c + 1) * sub_w) // 64)
+                    blk = crop[r0:r1, c0:c1]
+                    if np.any(blk == 2):
+                        sampled[r, c] = 2
+                    elif np.any(blk == 3):
+                        sampled[r, c] = 3
+                    elif np.any(blk == 1):
+                        sampled[r, c] = 1
+
+        flat = sampled.reshape(-1)
+        packed = np.zeros(1024, dtype=np.uint8)
+        for shift in range(4):
+            packed |= (flat[shift::4] & 0x03) << (shift * 2)
+
+        crop_ox_mm = max(-32767, min(32767, int(round((ox_m + hx0 * res_m) * 1000.0))))
+        crop_oy_mm = max(-32767, min(32767, int(round((oy_m + hy0 * res_m) * 1000.0))))
+        eff_res_mm = max(1, min(65535, int(round((max(sub_w, sub_h) * res_m / 64.0) * 1000.0))))
+        flags = (1 if snap["connected"] else 0) | ((1 if snap.get("mode") == MODE_AUTO_MAP else 0) << 1)
+
+        header = struct.pack(
+            "<4sHHhhHhHhhhHH",
+            b"S3MP",
+            64,
+            64,
+            crop_ox_mm,
+            crop_oy_mm,
+            eff_res_mm,
+            px_mm,
+            py_mm,
+            yaw_cdeg,
+            surfel_cnt,
+            min(65535, int(free_cnt)),
+            min(65535, int(occ_cnt)),
+            flags,
+        )
+        return header + packed.tobytes()
+
     async def ws_broadcast_loop() -> None:
         tick = 0
         while True:
@@ -1608,7 +1808,9 @@ def create_dashboard_app(
                 continue
             telem_text = json.dumps(shared_state.snapshot_telemetry())
             send_map = (tick % 8) == 0
+            send_scene_3d = isinstance(backend, StandaloneUdpRuntime) and ((tick % 3) == 0)
             map_text = json.dumps(shared_state.snapshot_map()) if send_map else None
+            scene3d_text = json.dumps(backend.scanner_3d.snapshot_scene_3d()) if send_scene_3d else None
             tick += 1
 
             stale: list[WebSocket] = []
@@ -1617,6 +1819,8 @@ def create_dashboard_app(
                     await ws.send_text(telem_text)
                     if map_text is not None:
                         await ws.send_text(map_text)
+                    if scene3d_text is not None:
+                        await ws.send_text(scene3d_text)
                 except Exception:
                     stale.append(ws)
             for dead in stale:
@@ -1838,6 +2042,27 @@ def create_dashboard_app(
         ports = list_rover_serial_ports()
         preferred = find_preferred_rover_serial_port()
         return JSONResponse({"ok": True, "preferred": preferred, "ports": ports})
+
+    @app.get("/api/s3_map")
+    async def api_s3_map() -> Response:
+        blob = build_s3_map_blob()
+        return Response(
+            content=blob,
+            media_type="application/octet-stream",
+            headers={"Cache-Control": "no-store", "Content-Length": str(len(blob))},
+        )
+
+    @app.get("/api/export_3d")
+    async def api_export_3d(fmt: str = "glb") -> FileResponse:
+        ext = "ply" if str(fmt).strip().lower() == "ply" else "glb"
+        export_dir = DASHBOARD_DIR / "exports"
+        out_path = export_dir / f"rover2wd_room_3d.{ext}"
+        if isinstance(backend, StandaloneUdpRuntime):
+            backend.scanner_3d.surfel_map.export_mesh(out_path, fmt=ext)
+        else:
+            Tof3DScanner().surfel_map.export_mesh(out_path, fmt=ext)
+        media = "application/octet-stream" if ext == "ply" else "model/gltf-binary"
+        return FileResponse(out_path, media_type=media, filename=out_path.name)
 
     @app.post("/api/serial/release")
     async def api_serial_release(pause_seconds: float = 90.0) -> JSONResponse:

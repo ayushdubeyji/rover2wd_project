@@ -4,6 +4,7 @@
   const MODE_SEMI_AUTO_ASSIST = 2;
   const MODE_ROS2_NAV = 3;
   const MODE_TABLE = 5;
+  const MODE_AUTO_MAP = 6;
   const MODE_ESTOP = 255;
 
   const state = {
@@ -140,6 +141,10 @@
         state.map = msg;
         rebuildOffscreenOccupancy(msg);
         renderMapStats(msg);
+      } else if (msg.type === "scene_3d") {
+        if (typeof window.onRover2wdScene3d === "function") {
+          window.onRover2wdScene3d(msg);
+        }
       }
     });
 

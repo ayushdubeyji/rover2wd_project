@@ -139,7 +139,8 @@ void updateStatusLed(uint8_t mode, bool imu_calibrating, uint32_t now_ms) {
   } else if (mode == MODE_BENCH_TEST) {
     const uint32_t phase = now_ms % 1000u;
     led_on = (phase < 90u) || (phase >= 180u && phase < 270u);
-  } else if (mode == MODE_HIGH_SPEED_SCURVE || mode == MODE_SEMI_AUTO_ASSIST || mode == MODE_ROS2_NAV) {
+  } else if (mode == MODE_HIGH_SPEED_SCURVE || mode == MODE_SEMI_AUTO_ASSIST ||
+             mode == MODE_ROS2_NAV || mode == MODE_AUTO_MAP) {
     led_on = true;
   } else {
     led_on = ((now_ms / 500u) % 2u) == 0u;
@@ -318,6 +319,10 @@ void core1TaskEntry(void*) {
 
   ImuSample last_imu;
   uint8_t prev_active_mode = 255;
+  uint8_t amap_stage = 0;
+  uint32_t amap_stage_ms = 0;
+  float amap_anchor_x = 0.0f;
+  float amap_anchor_y = 0.0f;
   memset(&last_imu, 0, sizeof(last_imu));
   last_imu.quat_w = 1.0f;
 
@@ -394,6 +399,10 @@ void core1TaskEntry(void*) {
       auto_escape.reset();
       caster_mon.reset();
       bio_nav.reset();
+      amap_stage = 0;
+      amap_stage_ms = now_ms;
+      amap_anchor_x = odom_x_m;
+      amap_anchor_y = odom_y_m;
     }
     prev_active_mode = active_mode;
     TofManager::update(active_mode, tuning.tof_pitch_deg, tof_snap);
@@ -506,6 +515,7 @@ void core1TaskEntry(void*) {
         (active_mode == MODE_HIGH_SPEED_SCURVE ||
          active_mode == MODE_SEMI_AUTO_ASSIST ||
          active_mode == MODE_ROS2_NAV ||
+         active_mode == MODE_AUTO_MAP ||
          active_mode == MODE_MANUAL)) {
       caster_stuck_now = caster_mon.update(
           now_ms,
@@ -877,6 +887,117 @@ void core1TaskEntry(void*) {
             nav_w_err_i = 0.0f;
             target_left = 0;
             target_right = 0;
+          }
+          break;
+        }
+
+        case MODE_AUTO_MAP: {
+          use_auto_pwm_cap = true;
+          const float map_cap = fminf(440.0f, auto_cap);
+          const bool pc_nav_active = (cmd.last_pc_drive_ms != 0) &&
+                                     ((now_ms - cmd.last_pc_drive_ms) <= 650u) &&
+                                     (fabsf(cmd.linear_vel_mps) > 0.005f || fabsf(cmd.angular_vel_radps) > 0.01f);
+          const bool pc_supervising = (cmd.last_pc_cmd_ms != 0) && ((now_ms - cmd.last_pc_cmd_ms) <= 1500u);
+
+          if (pc_nav_active) {
+            auto_escape.reset();
+            hpid.disarm(now_ms);
+            float v = clampF(cmd.linear_vel_mps, -0.24f, 0.24f);
+            const float w = clampF(cmd.angular_vel_radps, -0.50f, 0.50f);
+            if (v > 0.02f &&
+                (front_us_blocked ||
+                 (tof_snap.tof_ok &&
+                  nav_tof.min_front_mm < static_cast<uint16_t>((tuning.emergency_stop_mm * 3u) / 4u)))) {
+              v = 0.0f;
+              active_brake = front_us_blocked;
+            } else if (v < -0.02f && rear_blocked) {
+              v = 0.0f;
+              active_brake = true;
+            }
+            const float v_left = v - 0.5f * w * wheel_sep;
+            const float v_right = v + 0.5f * w * wheel_sep;
+            float ff_left = (v_left / RoverConfig::MAX_LINEAR_VEL_MPS) * max_cap;
+            float ff_right = (v_right / RoverConfig::MAX_LINEAR_VEL_MPS) * max_cap;
+
+            if (imu.imu_ok && (fabsf(v) > 0.01f || fabsf(w) > 0.02f)) {
+              const float w_err = clampF(w - angular_vel_radps, -2.0f, 2.0f);
+              nav_w_err_i = clampF(nav_w_err_i + w_err * dt_sec, -0.5f, 0.5f);
+              const float yaw_trim = w_err * 85.0f + nav_w_err_i * 18.0f;
+              ff_left -= yaw_trim;
+              ff_right += yaw_trim;
+            } else {
+              nav_w_err_i = 0.0f;
+            }
+            target_left = clampPermille(clampF(ff_left, -map_cap, map_cap));
+            target_right = clampPermille(clampF(ff_right, -map_cap, map_cap));
+          } else if (pc_supervising) {
+            auto_escape.reset();
+            hpid.disarm(now_ms);
+            nav_w_err_i = 0.0f;
+            target_left = 0;
+            target_right = 0;
+          } else {
+            nav_w_err_i = 0.0f;
+            const bool tof_alive = tof_snap.tof_ok && ((now_ms - tof_snap.last_frame_ms) <= 800u);
+            if (!tof_alive) {
+              auto_escape.reset();
+              hpid.disarm(now_ms);
+              target_left = 0;
+              target_right = 0;
+              break;
+            }
+            if (auto_escape.step(buildEscapeInput(), target_left, target_right, active_brake)) {
+              hpid.disarm(now_ms);
+              bio_nav.reset();
+              amap_stage = 0;
+              amap_stage_ms = now_ms;
+              amap_anchor_x = odom_x_m;
+              amap_anchor_y = odom_y_m;
+              break;
+            }
+            const float dist_moved = hypotf(odom_x_m - amap_anchor_x, odom_y_m - amap_anchor_y);
+            if (amap_stage == 0) {
+              if (dist_moved >= 1.10f || (now_ms - amap_stage_ms) >= 7500u) {
+                amap_stage = 1;
+                amap_stage_ms = now_ms;
+                target_left = 0;
+                target_right = 0;
+              } else {
+                const float base_fwd = fminf(360.0f, map_cap);
+                computeBioDrive(bio_nav, base_fwd, 0.0f, nav_tof, imu.imu_ok && !imu.calibrating,
+                                odom_x_m, odom_y_m, odom_yaw_rad, imu.gyro_z_radps, dt_sec, tuning, fminf(420.0f, map_cap),
+                                true, &g_local_map, now_ms, target_left, target_right);
+              }
+            } else if (amap_stage == 1) {
+              target_left = 0;
+              target_right = 0;
+              if ((now_ms - amap_stage_ms) >= 450u) {
+                amap_stage = 2;
+                amap_stage_ms = now_ms;
+              }
+            } else if (amap_stage == 2) {
+              const int16_t sweep_pwm = clampPermille(fminf(240.0f, map_cap));
+              target_left = static_cast<int16_t>(-sweep_pwm);
+              target_right = sweep_pwm;
+              if ((now_ms - amap_stage_ms) >= 1200u) {
+                amap_stage = 3;
+                amap_stage_ms = now_ms;
+              }
+            } else if (amap_stage == 3) {
+              const int16_t sweep_pwm = clampPermille(fminf(240.0f, map_cap));
+              target_left = sweep_pwm;
+              target_right = static_cast<int16_t>(-sweep_pwm);
+              if ((now_ms - amap_stage_ms) >= 1200u) {
+                amap_stage = 0;
+                amap_stage_ms = now_ms;
+                amap_anchor_x = odom_x_m;
+                amap_anchor_y = odom_y_m;
+                bio_nav.reset();
+              }
+            } else {
+              amap_stage = 0;
+              amap_stage_ms = now_ms;
+            }
           }
           break;
         }

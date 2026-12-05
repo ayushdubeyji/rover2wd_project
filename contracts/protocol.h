@@ -26,6 +26,7 @@ typedef enum : uint8_t {
   MODE_ROS2_NAV          = 3,
   MODE_BENCH_TEST        = 4,
   MODE_TABLE             = 5,
+  MODE_AUTO_MAP          = 6,
   MODE_ESTOP             = 255
 } RoverMode;
 
