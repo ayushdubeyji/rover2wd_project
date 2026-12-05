@@ -12,7 +12,7 @@
   <script src="/static/js/GLTFLoader.js"></script>
   <script src="/static/js/OrbitControls.js"></script>
 </head>
-<body data-fleet-view="split" data-key-focus="2wd">
+<body data-fleet-view="2wd" data-key-focus="2wd">
   <header class="fleet-shell-bar" aria-label="Unified Fleet Switcher">
     <div class="fleet-brand">
       <img src="/static/rover_icon.svg" alt="Fleet icon" width="34" height="34">
@@ -83,6 +83,7 @@
             </select>
             <button type="button" id="applyRuntimeBtn" class="ghost-btn">Switch</button>
           </div>
+          <button type="button" id="toggleMecanumBtn" class="ghost-btn" title="Show/Hide Mecanum Fleet View">+ Mecanum</button>
           <button type="button" id="drawerToggleBtn" class="secondary-btn" aria-expanded="true" aria-controls="tuningDrawer">
             Tuning &amp; OTA
           </button>
@@ -205,6 +206,20 @@
                   Hold WASD / Arrows or drag joystick. Spacebar latches E-STOP immediately.
                 </p>
                 <button type="button" id="clearEstopBtn" class="secondary-btn hidden">Clear E-STOP Latch</button>
+              </div>
+            </div>
+
+            <div class="drive-speed-bar">
+              <div class="slider-top">
+                <label for="driveSpeedSlider">Speed / Max Power</label>
+                <output id="driveSpeedOut" for="driveSpeedSlider">85%</output>
+              </div>
+              <input type="range" id="driveSpeedSlider" min="15" max="95" step="1" value="85">
+              <div class="preset-row">
+                <button type="button" class="preset-btn" data-speed-pct="40">40% Slow</button>
+                <button type="button" class="preset-btn" data-speed-pct="65">65% Cruise</button>
+                <button type="button" class="preset-btn" data-speed-pct="85">85% Fast</button>
+                <button type="button" class="preset-btn preset-warn" data-speed-pct="95">95% Max</button>
               </div>
             </div>
           </section>
@@ -574,7 +589,7 @@
             <div id="picam-body" style="display: flex; flex-direction: column; gap: 10px;">
                 <!-- Stream container -->
                 <div style="position: relative; width: 100%; height: 240px; background: #070a13; border-radius: 8px; overflow: hidden; border: 1px solid var(--border); display: flex; align-items: center; justify-content: center;">
-                    <img id="picam-stream-img" alt="Pi Camera Feed" style="width: 100%; height: 100%; object-fit: contain; display: block;" onerror="handlePiCamError(this)">
+                    <img id="picam-stream-img" alt="Pi Camera Feed" style="width: 100%; height: 100%; object-fit: contain; display: block;" onerror="if(window.handlePiCamError)handlePiCamError(this)">
                     <div id="picam-placeholder" style="position: absolute; inset: 0; display: none; flex-direction: column; align-items: center; justify-content: center; background: rgba(11,15,25,0.95); color: #94a3b8; font-size: 0.8rem; gap: 6px;">
                         <span style="font-size: 1.5rem;">📷</span>
                         <span>Optical Feed Disconnected</span>
@@ -747,12 +762,11 @@
             </div>
         </div>
         <button onclick="togglePiCamFullscreen(event)" style="position: absolute; top: 16px; right: 16px; z-index: 10000; background: rgba(15,23,42,0.85); border: 1px solid #334155; color: #fff; padding: 6px 14px; border-radius: 6px; cursor: pointer; font-size: 0.85rem; font-weight: 500;">✕ Close FPV (Esc)</button>
-        <img id="fpv-stream-img" src="" alt="Fullscreen FPV Stream" style="width: 100%; height: 100%; object-fit: contain; display: block;" onerror="handlePiCamError(this)">
+        <img id="fpv-stream-img" alt="Fullscreen FPV Stream" style="width: 100%; height: 100%; object-fit: contain; display: block;" onerror="if(window.handlePiCamError)handlePiCamError(this)">
     </div>
 
   <script src="/static/fleet_config.js"></script>
   <script src="/static/app.js"></script>
   <script src="/static/rover2wd_twin.js"></script>
-  <script src="/static/mecanum_twin.js"></script>
 </body>
 </html>

@@ -504,6 +504,7 @@ class StandaloneUdpRuntime:
         self._pending_spin_pulse = 0
         self._pending_zero_odom_pulse = 0
         self._pending_mode_burst = 0
+        self._pending_tuning_resend = 0
         self._trailing_stop_packets = 0
         self._was_driving = False
         self._explicit_mode_ts = 0.0
@@ -1073,9 +1074,19 @@ class StandaloneUdpRuntime:
             with self.state.lock:
                 self.state.recovery_state = self.goal_ctrl.recovery_state
 
+        tuning_resend_pkt: bytes | None = None
+        with self._cmd_lock:
+            if self._pending_tuning_resend > 0:
+                self._pending_tuning_resend -= 1
+                with self.state.lock:
+                    tuning_resend_pkt = self.state.tuning.pack()
+
         if pkt is not None:
             with self._io_lock:
                 self._send_packet(pkt.pack())
+        if tuning_resend_pkt is not None:
+            with self._io_lock:
+                self._send_packet(tuning_resend_pkt)
 
     def handle_command(self, cmd: str, msg: dict[str, Any]) -> tuple[bool, str]:
         if cmd == "set_mode":
@@ -1210,6 +1221,8 @@ class StandaloneUdpRuntime:
         if cmd == "tuning":
             payload_json = json.dumps(msg)
             self._explicit_tuning_ts = time.monotonic()
+            with self._cmd_lock:
+                self._pending_tuning_resend = 3
             with self.state.lock:
                 updated = tuning_json_to_packet(payload_json, self.state.tuning)
                 self.state.tuning = updated

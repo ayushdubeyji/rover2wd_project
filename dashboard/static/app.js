@@ -68,6 +68,9 @@
     seqReadout: document.getElementById("seqReadout"),
     maxPwmSlider: document.getElementById("maxPwmSlider"),
     maxPwmOut: document.getElementById("maxPwmOut"),
+    driveSpeedSlider: document.getElementById("driveSpeedSlider"),
+    driveSpeedOut: document.getElementById("driveSpeedOut"),
+    speedPresetBtns: Array.from(document.querySelectorAll("[data-speed-pct]")),
     pwmWarnBadge: document.getElementById("pwmWarnBadge"),
     pwmPreset85Btn: document.getElementById("pwmPreset85Btn"),
     pwmPreset95Btn: document.getElementById("pwmPreset95Btn"),
@@ -365,6 +368,8 @@
       const pwmPct = Number(t.tuning.max_pwm_pct);
       els.maxPwmSlider.value = String(pwmPct);
       els.maxPwmOut.textContent = `${pwmPct}%`;
+      if (els.driveSpeedSlider) els.driveSpeedSlider.value = String(pwmPct);
+      if (els.driveSpeedOut) els.driveSpeedOut.textContent = `${pwmPct}%`;
       if (els.pwmWarnBadge) {
         els.pwmWarnBadge.classList.toggle("pill-hidden", pwmPct <= 85);
       }
@@ -413,24 +418,24 @@
         const val = cells[gy * w + gx];
         const idx = (canvasRow * w + gx) * 4;
         if (val < 0) {
-          buf[idx] = 226;
-          buf[idx + 1] = 232;
-          buf[idx + 2] = 240;
+          buf[idx] = 11;
+          buf[idx + 1] = 18;
+          buf[idx + 2] = 32;
           buf[idx + 3] = 255;
         } else if (val >= 65) {
-          buf[idx] = 15;
-          buf[idx + 1] = 23;
-          buf[idx + 2] = 42;
+          buf[idx] = 255;
+          buf[idx + 1] = 122;
+          buf[idx + 2] = 26;
           buf[idx + 3] = 255;
         } else if (val <= 35) {
-          buf[idx] = 255;
-          buf[idx + 1] = 255;
-          buf[idx + 2] = 255;
+          buf[idx] = 30;
+          buf[idx + 1] = 41;
+          buf[idx + 2] = 59;
           buf[idx + 3] = 255;
         } else {
-          buf[idx] = 148;
-          buf[idx + 1] = 163;
-          buf[idx + 2] = 184;
+          buf[idx] = 51;
+          buf[idx + 1] = 65;
+          buf[idx + 2] = 85;
           buf[idx + 3] = 255;
         }
       }
@@ -657,7 +662,7 @@
     if (state.keysDown.has("KeyS") || state.keysDown.has("ArrowDown")) thr -= 1;
     if (state.keysDown.has("KeyA") || state.keysDown.has("ArrowLeft")) str += 1;
     if (state.keysDown.has("KeyD") || state.keysDown.has("ArrowRight")) str -= 1;
-    return { throttle: thr * 0.78, steer: str * 0.65 };
+    return { throttle: thr, steer: str * 0.72 };
   }
 
   function transmitActiveDrive() {
@@ -796,9 +801,11 @@
     }
   }
 
-  function publishTuningUpdate() {
-    state.tuningDirtyUntil = Date.now() + 900;
-    const pwmPct = Number(els.maxPwmSlider.value);
+  function publishTuningUpdate(explicitPwm) {
+    state.tuningDirtyUntil = Date.now() + 1800;
+    const pwmPct = explicitPwm !== undefined ? Number(explicitPwm) : Number(els.maxPwmSlider.value);
+    els.maxPwmSlider.value = String(pwmPct);
+    if (els.driveSpeedSlider) els.driveSpeedSlider.value = String(pwmPct);
     const estopMm = els.estopDistSlider ? Number(els.estopDistSlider.value) : 250;
     const wheelSep = els.wheelTrackInput ? Number(els.wheelTrackInput.value) : 0.136;
     const encSlots = els.encSlotsInput ? Number(els.encSlotsInput.value) : 20;
@@ -819,6 +826,7 @@
       single_encoder: els.singleEncToggle ? Boolean(els.singleEncToggle.checked) : false,
     };
     els.maxPwmOut.textContent = `${payload.max_pwm_pct}%`;
+    if (els.driveSpeedOut) els.driveSpeedOut.textContent = `${payload.max_pwm_pct}%`;
     if (els.pwmWarnBadge) {
       els.pwmWarnBadge.classList.toggle("pill-hidden", payload.max_pwm_pct <= 85);
     }
@@ -928,16 +936,29 @@
 
     if (els.pwmPreset85Btn) {
       els.pwmPreset85Btn.addEventListener("click", () => {
-        els.maxPwmSlider.value = "85";
-        publishTuningUpdate();
+        publishTuningUpdate(85);
         els.pwmPreset85Btn.blur();
       });
     }
     if (els.pwmPreset95Btn) {
       els.pwmPreset95Btn.addEventListener("click", () => {
-        els.maxPwmSlider.value = "95";
-        publishTuningUpdate();
+        publishTuningUpdate(95);
         els.pwmPreset95Btn.blur();
+      });
+    }
+    if (els.driveSpeedSlider) {
+      els.driveSpeedSlider.addEventListener("input", () => {
+        publishTuningUpdate(els.driveSpeedSlider.value);
+      });
+      els.driveSpeedSlider.addEventListener("change", () => {
+        publishTuningUpdate(els.driveSpeedSlider.value);
+        els.driveSpeedSlider.blur();
+      });
+    }
+    for (const spBtn of els.speedPresetBtns || []) {
+      spBtn.addEventListener("click", () => {
+        publishTuningUpdate(spBtn.dataset.speedPct);
+        spBtn.blur();
       });
     }
 
@@ -959,7 +980,6 @@
     for (const inputEl of tuningInputs) {
       inputEl.addEventListener("input", () => {
         publishTuningUpdate();
-        if (inputEl.type !== "number") inputEl.blur();
       });
       inputEl.addEventListener("change", () => {
         publishTuningUpdate();
@@ -968,7 +988,6 @@
     }
 
     for (const ctrl of document.querySelectorAll('input[type="range"], select')) {
-      ctrl.addEventListener("input", () => ctrl.blur());
       ctrl.addEventListener("change", () => ctrl.blur());
     }
 

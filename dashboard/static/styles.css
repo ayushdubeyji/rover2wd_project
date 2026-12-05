@@ -559,9 +559,9 @@ input:not([type="range"]):user-invalid {
   inline-size: clamp(118px, 30cqi, 142px);
   block-size: clamp(118px, 30cqi, 142px);
   border-radius: 50%;
-  background: radial-gradient(circle, #ffffff 0%, #e2e8f0 78%);
+  background: radial-gradient(circle, #1e293b 0%, #070b14 82%);
   border: 2px solid var(--border-strong);
-  box-shadow: inset 0 2px 5px rgba(15, 23, 42, 0.1);
+  box-shadow: inset 0 2px 8px rgba(0, 0, 0, 0.55);
   flex-shrink: 0;
   user-select: none;
   touch-action: none;
@@ -1149,6 +1149,51 @@ body[data-fleet-view="split"] .fleet-main-layout {
   body[data-fleet-view="split"] .fleet-main-layout {
     grid-template-columns: 1fr;
   }
+}
+
+body[data-fleet-view="2wd"] .fleet-shell-bar {
+  display: none;
+}
+
+body[data-fleet-view="2wd"] .fleet-main-layout {
+  padding: 0;
+  gap: 0;
+}
+
+body[data-fleet-view="2wd"] #panel-2wd {
+  border: none;
+  border-radius: 0;
+}
+
+body[data-fleet-view="2wd"] .workspace {
+  grid-template-columns: minmax(0, 1.85fr) minmax(275px, 0.9fr) clamp(260px, 21vw, 315px);
+  align-items: start;
+}
+
+body[data-fleet-view="2wd"] .mid-column {
+  display: flex;
+  flex-direction: column;
+  gap: 0.65rem;
+}
+
+body[data-fleet-view="2wd"] .drive-panel {
+  flex: 0 0 auto;
+}
+
+body[data-fleet-view="2wd"] #twin2wdCanvas {
+  height: 440px;
+}
+
+body[data-fleet-view="2wd"] .canvas-shell {
+  height: 440px !important;
+}
+
+.drive-speed-bar {
+  margin: 0 0.8rem 0.75rem;
+  padding: 0.55rem 0.7rem;
+  background: rgba(15, 23, 42, 0.75);
+  border: 1px solid var(--border-strong);
+  border-radius: 8px;
 }
 
 .fleet-hidden {

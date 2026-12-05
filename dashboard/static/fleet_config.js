@@ -19,7 +19,7 @@
   }
 
   const state = {
-    view: qs.get("view") || localStorage.getItem("fleet_view") || "split",
+    view: qs.get("view") || localStorage.getItem("fleet_view_v2") || (hostedOnMec ? "mecanum" : "2wd"),
     keyFocus: qs.get("keys") || localStorage.getItem("fleet_key_focus") || (hostedOnMec ? "mecanum" : "2wd"),
     base2wd: qs.has("host2wd")
       ? cleanBase(qs.get("host2wd"), default2wdBase)
@@ -53,6 +53,19 @@
     if (p2) p2.classList.toggle("fleet-hidden", state.view === "mecanum");
     if (pm) pm.classList.toggle("fleet-hidden", state.view === "2wd");
 
+    const toggleMecBtn = document.getElementById("toggleMecanumBtn");
+    if (toggleMecBtn) {
+      toggleMecBtn.textContent = state.view === "2wd" ? "+ Mecanum" : "2WD Only";
+      toggleMecBtn.classList.toggle("active", state.view !== "2wd");
+    }
+
+    if (state.view !== "2wd" && !window.__mecanumScriptLoaded) {
+      window.__mecanumScriptLoaded = true;
+      const s = document.createElement("script");
+      s.src = "/static/mecanum_twin.js";
+      document.body.appendChild(s);
+    }
+
     requestAnimationFrame(() => {
       window.dispatchEvent(new Event("resize"));
       if (typeof window.resizeRover2wd3d === "function") window.resizeRover2wd3d();
@@ -82,7 +95,7 @@
     setView: (view) => {
       if (!["split", "2wd", "mecanum"].includes(view)) return;
       state.view = view;
-      localStorage.setItem("fleet_view", view);
+      localStorage.setItem("fleet_view_v2", view);
       if (view === "2wd" || view === "mecanum") {
         state.keyFocus = view;
         localStorage.setItem("fleet_key_focus", view);
@@ -141,6 +154,13 @@
       estopAllBtn.addEventListener("click", () => {
         window.FLEET_CONFIG.triggerEstopAll();
         estopAllBtn.blur();
+      });
+    }
+    const toggleMecBtn = document.getElementById("toggleMecanumBtn");
+    if (toggleMecBtn) {
+      toggleMecBtn.addEventListener("click", () => {
+        window.FLEET_CONFIG.setView(state.view === "2wd" ? "split" : "2wd");
+        toggleMecBtn.blur();
       });
     }
     applyViewAndFocusDom();

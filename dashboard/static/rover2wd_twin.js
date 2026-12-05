@@ -135,6 +135,8 @@
   depthMesh.visible = false;
   tofGroup.add(depthMesh);
 
+  const fovRad = (45 * Math.PI) / 180;
+  const tanHalf = Math.tan(fovRad * 0.5);
   const depth16Dirs = [];
   for (let r = 0; r < 16; r += 1) {
     const v = 1.0 - (2.0 * (r + 0.5)) / 16.0;
@@ -264,8 +266,6 @@
   bindToggleBtn("btnTwinSurfel", () => showSurfelMap, (v) => { showSurfelMap = v; surfelMapGroup.visible = v; });
   bindToggleBtn("btnTwinDepthMesh", () => showDepthMesh, (v) => { showDepthMesh = v; depthMesh.visible = v; });
 
-  const fovRad = (45 * Math.PI) / 180;
-  const tanHalf = Math.tan(fovRad * 0.5);
   const rayDirs = [];
   for (let r = 0; r < 8; r += 1) {
     const v = 1.0 - (2.0 * (r + 0.5)) / 8.0; // +1 top .. -1 bottom
@@ -452,6 +452,11 @@
     }
   };
   window.addEventListener("resize", window.resizeRover2wd3d);
+  if (typeof ResizeObserver === "function") {
+    const ro = new ResizeObserver(() => window.resizeRover2wd3d());
+    ro.observe(container);
+  }
+  requestAnimationFrame(window.resizeRover2wd3d);
 
   function animate() {
     requestAnimationFrame(animate);

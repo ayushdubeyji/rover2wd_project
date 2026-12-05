@@ -1801,13 +1801,17 @@
                     }
 
                     // Update sensor visual cones & beams in Simulator Mode
-                    updateUsCone(usLeftCone, usLeftDisc, simUsL * 1000);
-                    updateUsCone(usRightCone, usRightDisc, simUsR * 1000);
-                    updateTofBeam(tofFLRay, simTofFL * 1000);
-                    updateTofBeam(tofFRRay, simTofFR * 1000);
-                    updateTofBeam(tofRLRay, simTofRL * 1000);
-                    updateTofBeam(tofRRRay, simTofRR * 1000);
-                    updateTofBeam(tofPTRay, simTofPT * 1000);
+                    if (typeof updateUsCone === 'function') {
+                        updateUsCone(usLeftCone, usLeftDisc, simUsL * 1000);
+                        updateUsCone(usRightCone, usRightDisc, simUsR * 1000);
+                    }
+                    if (typeof updateTofBeam === 'function') {
+                        updateTofBeam(tofFLRay, simTofFL * 1000);
+                        updateTofBeam(tofFRRay, simTofFR * 1000);
+                        updateTofBeam(tofRLRay, simTofRL * 1000);
+                        updateTofBeam(tofRRRay, simTofRR * 1000);
+                        updateTofBeam(tofPTRay, simTofPT * 1000);
+                    }
 
                     // Update HUD indicators
                     const hdDeg = (((-simYaw * 180 / Math.PI) % 360) + 360) % 360;
