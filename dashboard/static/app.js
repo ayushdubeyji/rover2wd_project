@@ -11,6 +11,7 @@
     ws: null,
     telemetry: null,
     map: null,
+    walls3d: [],
     viewScalePxPerM: 68,
     panOffsetXM: 0.0,
     panOffsetYM: 0.0,
@@ -115,6 +116,7 @@
       state.ws.send(JSON.stringify(payload));
     }
   }
+  window.sendRover2wdWsCmd = sendWs;
 
   function connectWebSocket() {
     const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
@@ -145,6 +147,9 @@
         rebuildOffscreenOccupancy(msg);
         renderMapStats(msg);
       } else if (msg.type === "scene_3d") {
+        if (Array.isArray(msg.walls_3d)) {
+          state.walls3d = msg.walls_3d;
+        }
         if (typeof window.onRover2wdScene3d === "function") {
           window.onRover2wdScene3d(msg);
         }
@@ -530,6 +535,23 @@
     ctx.lineTo(ox, oy + 10);
     ctx.stroke();
 
+    if (Array.isArray(state.walls3d) && state.walls3d.length > 0) {
+      ctx.save();
+      ctx.lineCap = "round";
+      ctx.strokeStyle = "#0284c7";
+      ctx.lineWidth = 3.2;
+      ctx.beginPath();
+      for (let i = 0; i < state.walls3d.length; i += 1) {
+        const w = state.walls3d[i];
+        const [wx0, wy0] = worldToCanvas(Number(w.x0 || 0), Number(w.y0 || 0), cw, ch);
+        const [wx1, wy1] = worldToCanvas(Number(w.x1 || 0), Number(w.y1 || 0), cw, ch);
+        ctx.moveTo(wx0, wy0);
+        ctx.lineTo(wx1, wy1);
+      }
+      ctx.stroke();
+      ctx.restore();
+    }
+
     const t = state.telemetry;
     if (t) {
       if (t.breadcrumbs && t.breadcrumbs.length > 1) {
@@ -573,11 +595,13 @@
       ctx.rotate(-t.pose.yaw);
 
       const fovHalfRad = (22.5 * Math.PI) / 180;
+      const tofYawOffRad = ((Number(t.tof_yaw_deg || 0)) * Math.PI) / 180;
+      const tofOx = 4 * Math.cos(tofYawOffRad);
       const coneLenPx = Math.min(1.2, (t.clearance_mm.center || 1000) / 1000) * state.viewScalePxPerM;
       ctx.fillStyle = "rgba(2, 132, 199, 0.16)";
       ctx.beginPath();
-      ctx.moveTo(4, 0);
-      ctx.arc(4, 0, Math.max(18, coneLenPx), -fovHalfRad, fovHalfRad);
+      ctx.moveTo(tofOx, 0);
+      ctx.arc(tofOx, 0, Math.max(18, coneLenPx), tofYawOffRad - fovHalfRad, tofYawOffRad + fovHalfRad);
       ctx.closePath();
       ctx.fill();
 
@@ -875,12 +899,14 @@
     });
 
     els.zeroOdomBtn.addEventListener("click", () => {
+      state.walls3d = [];
       sendWs({ cmd: "zero_odom" });
       els.zeroOdomBtn.blur();
     });
 
     if (els.clearMapBtn) {
       els.clearMapBtn.addEventListener("click", () => {
+        state.walls3d = [];
         sendWs({ cmd: "clear_map" });
         els.clearMapBtn.blur();
       });

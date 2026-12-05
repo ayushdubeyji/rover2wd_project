@@ -263,6 +263,7 @@ class SharedDashboardState:
         self.nav_goal: dict[str, Any] | None = None
         self.recovery_state: str = "IDLE"
         self.tuning = PcToRoverTuning()
+        self.tof_yaw_deg = 0.0 if runtime_mode == "sim" else 180.0
         self.map_source = "fallback"
 
         self.slam_grid: dict[str, Any] | None = None
@@ -360,6 +361,7 @@ class SharedDashboardState:
                 "nav_goal": dict(self.nav_goal) if self.nav_goal is not None else None,
                 "recovery_state": self.recovery_state,
                 "tuning": tuning_packet_to_dict(self.tuning),
+                "tof_yaw_deg": round(float(self.tof_yaw_deg), 1),
                 "map_source": self.map_source,
             }
 
@@ -492,11 +494,12 @@ class StandaloneUdpRuntime:
 
         self.ekf = PoseEkfSE2()
         self.scan_matcher = CorrelativeScanMatcher2D()
-        self.scanner_3d = Tof3DScanner()
+        self.tof_yaw_deg = 0.0 if enable_sim else 180.0
+        self.scanner_3d = Tof3DScanner(tof_yaw_deg=self.tof_yaw_deg)
         self.frontier_explorer = FrontierExplorer2D()
         self._auto_map_dwell_until = 0.0
         self._auto_map_complete = False
-        self.projector = TofFrustumProjector()
+        self.projector = TofFrustumProjector(mount_yaw_deg=self.tof_yaw_deg)
         self._serial_pause_until = 0.0
         self.mapper = BresenhamOccupancyMapper(
             resolution_m=0.04,
@@ -995,6 +998,7 @@ class StandaloneUdpRuntime:
                 self.ekf.update_odom_xy(mx, my, r_xy=0.020)
                 pose_x, pose_y, pose_yaw = self.ekf.update_yaw(myaw, r_yaw=0.010)
 
+        yaw_rad_off = math.radians(self.tof_yaw_deg)
         self.mapper.integrate_scan(
             pose_x_m=pose_x,
             pose_y_m=pose_y,
@@ -1004,8 +1008,12 @@ class StandaloneUdpRuntime:
             angle_increment_rad=proj.angle_increment,
             range_min_m=proj.range_min,
             range_max_m=proj.range_max,
+            sensor_offset_x_m=0.050 * math.cos(yaw_rad_off),
+            sensor_offset_y_m=0.050 * math.sin(yaw_rad_off),
         )
         tof_pitch_cur = self.state.tuning.tof_pitch_deg
+        with self.state.lock:
+            occ_grid_cur = self.state.fallback_grid
         scan3d_res = self.scanner_3d.process_frame(
             tof_mm=active_cells,
             tof_resolution=latest_pkt.tof_resolution,
@@ -1017,10 +1025,15 @@ class StandaloneUdpRuntime:
             tof_pitch_deg=tof_pitch_cur,
             linear_vel_mps=latest_pkt.linear_vel_mps,
             angular_vel_radps=latest_pkt.angular_vel_radps,
-            fuse_into_map=not bool(latest_pkt.status_flags & STATUS_360_SPIN_ACTIVE),
+            gyro_xyz_radps=(latest_pkt.gyro_x_radps, latest_pkt.gyro_y_radps, latest_pkt.gyro_z_radps),
+            accel_xyz_mps2=(latest_pkt.accel_x_mps2, latest_pkt.accel_y_mps2, latest_pkt.accel_z_mps2),
+            dt_sec=dt,
+            occ_grid=occ_grid_cur,
+            fuse_into_map=True,
         )
-        for x0, y0, x1, y1 in scan3d_res.get("wall_segments", ()):
-            self.mapper.integrate_wall_segment(x0, y0, x1, y1, weight=0.45)
+        if self.scanner_3d.frame_count % 8 == 0:
+            for x0, y0, x1, y1 in scan3d_res.get("wall_segments", ()):
+                self.mapper.integrate_wall_segment(x0, y0, x1, y1, weight=0.20)
 
         self._scan_integrate_counter += 1
         if self._scan_integrate_counter % 5 == 0:
@@ -1435,6 +1448,20 @@ class StandaloneUdpRuntime:
                 self.state.breadcrumbs.clear()
             return True, "Persistent map memory cleared"
 
+        if cmd == "set_tof_yaw":
+            new_yaw = float(msg.get("tof_yaw_deg", 180.0))
+            self.tof_yaw_deg = 180.0 if abs(((new_yaw + 180.0) % 360.0) - 180.0) > 90.0 else 0.0
+            self.projector.set_yaw_deg(self.tof_yaw_deg)
+            self.scanner_3d.tof_yaw_deg = self.tof_yaw_deg
+            self.mapper.reset()
+            self.scan_matcher.reset()
+            self.scanner_3d.reset()
+            self._refresh_fallback_grid_state()
+            with self.state.lock:
+                self.state.tof_yaw_deg = self.tof_yaw_deg
+                self.state.breadcrumbs.clear()
+            return True, f"ToF mount yaw set to {int(self.tof_yaw_deg)} deg"
+
         if cmd == "map_source":
             src = str(msg.get("source", "fallback")).strip().lower()
             if src not in ("slam", "fallback"):
@@ -1489,6 +1516,9 @@ class StandaloneUdpRuntime:
                 self._prev_rover_spin_active = False
                 self._latest_proj = None
                 self.ekf.reset(0.0, 0.0, 0.0)
+                self.tof_yaw_deg = 0.0 if self.enable_sim else 180.0
+                self.projector.set_yaw_deg(self.tof_yaw_deg)
+                self.scanner_3d.tof_yaw_deg = self.tof_yaw_deg
                 self.mapper.reset()
                 self.scan_matcher.reset()
                 self.scanner_3d.reset()
@@ -1497,6 +1527,7 @@ class StandaloneUdpRuntime:
                 with self.state.lock:
                     self.state.runtime_mode = target_mode
                     self.state.rover_ip = self.rover_ip
+                    self.state.tof_yaw_deg = self.tof_yaw_deg
                     self.state.serial_port = None
                     self.state.connected = False
                     self.state.seq = 0
@@ -2476,7 +2507,7 @@ def create_dashboard_app(
                     ok, detail = False, str(exc)
 
                 await websocket.send_text(json.dumps({"type": "ack", "cmd": cmd, "ok": ok, "detail": detail}))
-                if cmd in ("map_source", "zero_odom", "clear_map", "switch_runtime"):
+                if cmd in ("map_source", "zero_odom", "clear_map", "switch_runtime", "set_tof_yaw"):
                     await websocket.send_text(json.dumps(shared_state.snapshot_telemetry()))
                     await websocket.send_text(json.dumps(shared_state.snapshot_map()))
         except WebSocketDisconnect:

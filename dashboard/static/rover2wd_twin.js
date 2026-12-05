@@ -67,10 +67,14 @@
   const frontUsArc = makeUsArc(-0.09, -Math.PI / 2);
   const rearUsArc = makeUsArc(0.09, Math.PI / 2);
 
-  // 64-ray VL53L5CX ToF visualizer originating at front mast (0, 0.155, -0.045) pointing -Z
+  // 64-ray VL53L5CX ToF visualizer mounted inside tofYawGroup (supports 180 deg mount flip)
+  const tofYawGroup = new THREE.Group();
+  tofYawGroup.rotation.y = Math.PI;
+  roverRoot.add(tofYawGroup);
+
   const tofGroup = new THREE.Group();
   tofGroup.position.set(0, 0.155, -0.045);
-  roverRoot.add(tofGroup);
+  tofYawGroup.add(tofGroup);
 
   const rayPositions = new Float32Array(64 * 2 * 3);
   const rayColors = new Float32Array(64 * 2 * 3);
@@ -94,31 +98,55 @@
   );
   tofGroup.add(dotCloud);
 
-  // Fixed world-space 3D scanner layers (Ferrolho flat squares + persistent surfels)
+  // Fixed world-space 3D scanner layers: extruded architectural walls + TSDF surface mesh
   const world3dGroup = new THREE.Group();
   scene.add(world3dGroup);
 
-  const livePlanesGroup = new THREE.Group();
-  world3dGroup.add(livePlanesGroup);
+  const walls3dGroup = new THREE.Group();
+  world3dGroup.add(walls3dGroup);
 
-  const surfelMapGroup = new THREE.Group();
-  world3dGroup.add(surfelMapGroup);
+  const tsdfMeshGroup = new THREE.Group();
+  world3dGroup.add(tsdfMeshGroup);
 
-  // Smooth 16x16 interpolated depth surface mesh in ToF sensor frame
+  const tsdfMat = new THREE.MeshStandardMaterial({
+    vertexColors: true,
+    roughness: 0.45,
+    metalness: 0.08,
+    side: THREE.DoubleSide,
+    transparent: true,
+    opacity: 0.86,
+  });
+  const tsdfSurfaceMesh = new THREE.Mesh(new THREE.BufferGeometry(), tsdfMat);
+  tsdfSurfaceMesh.visible = false;
+  tsdfMeshGroup.add(tsdfSurfaceMesh);
+
+  const parallaxGeo = new THREE.BufferGeometry();
+  const parallaxPtsObj = new THREE.Points(
+    parallaxGeo,
+    new THREE.PointsMaterial({ color: 0x34d399, size: 0.024, transparent: true, opacity: 0.82, sizeAttenuation: true })
+  );
+  parallaxPtsObj.visible = false;
+  walls3dGroup.add(parallaxPtsObj);
+
+  const wallMat = new THREE.MeshStandardMaterial({
+    color: 0x0ea5e9,
+    emissive: 0x0369a1,
+    emissiveIntensity: 0.32,
+    roughness: 0.38,
+    metalness: 0.12,
+    transparent: true,
+    opacity: 0.62,
+  });
+  const wallEdgeMat = new THREE.LineBasicMaterial({ color: 0x7dd3fc, transparent: true, opacity: 0.92 });
+  const wallGeomGroup = new THREE.Group();
+  walls3dGroup.add(wallGeomGroup);
+
+  // Smooth 16x16 interpolated depth surface mesh in ToF sensor frame (discontinuity-culled)
   const depthMeshGeo = new THREE.BufferGeometry();
   const depthMeshPos = new Float32Array(16 * 16 * 3);
   const depthMeshCol = new Float32Array(16 * 16 * 3);
-  const depthMeshIdx = [];
-  for (let r = 0; r < 15; r += 1) {
-    for (let c = 0; c < 15; c += 1) {
-      const i0 = r * 16 + c;
-      const i1 = i0 + 1;
-      const i2 = (r + 1) * 16 + c;
-      const i3 = i2 + 1;
-      depthMeshIdx.push(i0, i2, i1, i1, i2, i3);
-    }
-  }
-  depthMeshGeo.setIndex(depthMeshIdx);
+  const depthCellM = new Float32Array(16 * 16);
+  const depthCellOk = new Uint8Array(16 * 16);
   depthMeshGeo.setAttribute("position", new THREE.BufferAttribute(depthMeshPos, 3));
   depthMeshGeo.setAttribute("color", new THREE.BufferAttribute(depthMeshCol, 3));
   const depthMesh = new THREE.Mesh(
@@ -126,7 +154,7 @@
     new THREE.MeshBasicMaterial({
       vertexColors: true,
       transparent: true,
-      opacity: 0.42,
+      opacity: 0.48,
       side: THREE.DoubleSide,
       wireframe: false,
       depthWrite: false,
@@ -146,85 +174,120 @@
     }
   }
 
-  let showFlatSq = true;
-  let showSurfelMap = true;
+  let showWalls3d = true;
+  let showTsdfSurface = true;
   let showDepthMesh = true;
-
-  function makeQuadMesh(corners, colorHex, opacity, withEdge) {
-    // Convert ROS world (x, y, z) -> Three.js (-y, z, -x)
-    const verts = new Float32Array(12);
-    for (let i = 0; i < 4; i += 1) {
-      const pt = corners[i];
-      verts[i * 3] = -Number(pt[1] || 0);
-      verts[i * 3 + 1] = Number(pt[2] || 0);
-      verts[i * 3 + 2] = -Number(pt[0] || 0);
-    }
-    const geo = new THREE.BufferGeometry();
-    geo.setAttribute("position", new THREE.BufferAttribute(verts, 3));
-    geo.setIndex([0, 1, 2, 0, 2, 3]);
-    geo.computeVertexNormals();
-    const mat = new THREE.MeshBasicMaterial({
-      color: colorHex,
-      transparent: true,
-      opacity,
-      side: THREE.DoubleSide,
-      depthWrite: false,
-    });
-    const mesh = new THREE.Mesh(geo, mat);
-    if (withEdge) {
-      const edges = new THREE.LineSegments(
-        new THREE.EdgesGeometry(geo),
-        new THREE.LineBasicMaterial({ color: colorHex, transparent: true, opacity: Math.min(1, opacity + 0.38) })
-      );
-      mesh.add(edges);
-    }
-    return mesh;
-  }
 
   function clearGroupChildren(group) {
     while (group.children.length > 0) {
       const child = group.children.pop();
       if (child.geometry) child.geometry.dispose();
-      if (child.material) child.material.dispose();
       if (child.children) {
         child.children.forEach((sub) => {
           if (sub.geometry) sub.geometry.dispose();
-          if (sub.material) sub.material.dispose();
         });
       }
     }
   }
 
+  function makeWallBlock(w) {
+    const x0 = Number(w.x0 || 0);
+    const y0 = Number(w.y0 || 0);
+    const x1 = Number(w.x1 || 0);
+    const y1 = Number(w.y1 || 0);
+    const z0 = Math.max(0.0, Number(w.z0 ?? 0.0));
+    const z1 = Math.max(z0 + 0.14, Number(w.z1 ?? 0.34));
+    // ROS (x, y, z) -> Three.js (-y, z, -x)
+    const dx3 = -y1 - (-y0);
+    const dz3 = -x1 - (-x0);
+    const segLen = Math.hypot(dx3, dz3);
+    if (segLen < 0.08) return null;
+    const wallH = z1 - z0;
+    const boxGeo = new THREE.BoxGeometry(segLen, wallH, 0.045);
+    const mesh = new THREE.Mesh(boxGeo, wallMat);
+    mesh.position.set((-y0 - y1) * 0.5, z0 + wallH * 0.5, (-x0 - x1) * 0.5);
+    mesh.rotation.y = -Math.atan2(dz3, dx3);
+    const rim = new THREE.LineSegments(new THREE.EdgesGeometry(boxGeo), wallEdgeMat);
+    mesh.add(rim);
+    return mesh;
+  }
+
   window.onRover2wdScene3d = (msg) => {
     if (!msg) return;
+    if (msg.tof_yaw_deg !== undefined) syncTofYaw(msg.tof_yaw_deg);
 
-    if (showFlatSq && Array.isArray(msg.live_planes)) {
-      clearGroupChildren(livePlanesGroup);
-      msg.live_planes.forEach((pl, idx) => {
-        if (!Array.isArray(pl.corners) || pl.corners.length < 4) return;
-        const col = pl.kind === "wall" ? (idx === 0 ? 0x22d3ee : 0x34d399) : pl.kind === "floor" ? 0x64748b : 0xfbbf24;
-        livePlanesGroup.add(makeQuadMesh(pl.corners, col, 0.34, true));
-        if (Array.isArray(pl.c) && Array.isArray(pl.n)) {
-          const orig = new THREE.Vector3(-pl.c[1], pl.c[2], -pl.c[0]);
-          const dir = new THREE.Vector3(-pl.n[1], pl.n[2], -pl.n[0]).normalize();
-          livePlanesGroup.add(new THREE.ArrowHelper(dir, orig, 0.18, col, 0.05, 0.03));
+    if (showWalls3d) {
+      clearGroupChildren(wallGeomGroup);
+      if (Array.isArray(msg.walls_3d) && msg.walls_3d.length > 0) {
+        msg.walls_3d.forEach((w) => {
+          const block = makeWallBlock(w);
+          if (block) wallGeomGroup.add(block);
+        });
+      }
+      if (Array.isArray(msg.parallax_pts) && msg.parallax_pts.length >= 1) {
+        const pts = msg.parallax_pts;
+        const isNested = Array.isArray(pts[0]);
+        const n = isNested ? pts.length : Math.floor(pts.length / 3);
+        const pos = new Float32Array(n * 3);
+        let validCount = 0;
+        for (let i = 0; i < n; i += 1) {
+          const rx = Number(isNested ? pts[i][0] : pts[i * 3]);
+          const ry = Number(isNested ? pts[i][1] : pts[i * 3 + 1]);
+          const rz = Number(isNested ? pts[i][2] : pts[i * 3 + 2]);
+          if (Number.isFinite(rx) && Number.isFinite(ry) && Number.isFinite(rz)) {
+            pos[validCount * 3] = -ry;
+            pos[validCount * 3 + 1] = rz;
+            pos[validCount * 3 + 2] = -rx;
+            validCount += 1;
+          }
         }
-      });
-      livePlanesGroup.visible = true;
+        if (validCount > 0) {
+          parallaxGeo.setAttribute("position", new THREE.BufferAttribute(pos.subarray(0, validCount * 3), 3));
+          parallaxGeo.computeBoundingSphere();
+          parallaxPtsObj.visible = true;
+        } else {
+          parallaxPtsObj.visible = false;
+        }
+      } else {
+        parallaxPtsObj.visible = false;
+      }
+      walls3dGroup.visible = true;
     } else {
-      livePlanesGroup.visible = false;
+      walls3dGroup.visible = false;
     }
 
-    if (showSurfelMap && Array.isArray(msg.surfels)) {
-      clearGroupChildren(surfelMapGroup);
-      msg.surfels.forEach((s) => {
-        if (!Array.isArray(s.corners) || s.corners.length < 4) return;
-        const col = s.kind === "wall" ? 0x0284c7 : 0xd97706;
-        surfelMapGroup.add(makeQuadMesh(s.corners, col, 0.24, true));
-      });
-      surfelMapGroup.visible = true;
+    if (showTsdfSurface && msg.tsdf_mesh && Array.isArray(msg.tsdf_mesh.v) && Array.isArray(msg.tsdf_mesh.i) && msg.tsdf_mesh.i.length >= 3) {
+      const rv = msg.tsdf_mesh.v;
+      const ri = msg.tsdf_mesh.i;
+      const nVerts = Math.floor(rv.length / 3);
+      const pos = new Float32Array(nVerts * 3);
+      const col = new Float32Array(nVerts * 3);
+      const cTmp = new THREE.Color();
+      for (let i = 0; i < nVerts; i += 1) {
+        const rx = Number(rv[i * 3] || 0);
+        const ry = Number(rv[i * 3 + 1] || 0);
+        const rz = Number(rv[i * 3 + 2] || 0);
+        pos[i * 3] = -ry;
+        pos[i * 3 + 1] = rz;
+        pos[i * 3 + 2] = -rx;
+        const hNorm = Math.max(0.0, Math.min(1.0, rz / 0.55));
+        cTmp.setHSL(0.54 - hNorm * 0.14, 0.78, 0.44 + hNorm * 0.18);
+        col[i * 3] = cTmp.r;
+        col[i * 3 + 1] = cTmp.g;
+        col[i * 3 + 2] = cTmp.b;
+      }
+      const nextGeo = new THREE.BufferGeometry();
+      nextGeo.setAttribute("position", new THREE.BufferAttribute(pos, 3));
+      nextGeo.setAttribute("color", new THREE.BufferAttribute(col, 3));
+      nextGeo.setIndex(ri);
+      nextGeo.computeVertexNormals();
+      tsdfSurfaceMesh.geometry.dispose();
+      tsdfSurfaceMesh.geometry = nextGeo;
+      tsdfSurfaceMesh.visible = true;
+      tsdfMeshGroup.visible = true;
     } else {
-      surfelMapGroup.visible = false;
+      tsdfSurfaceMesh.visible = false;
+      tsdfMeshGroup.visible = false;
     }
 
     if (showDepthMesh && Array.isArray(msg.depth_16x16_mm) && msg.depth_16x16_mm.length === 256) {
@@ -232,8 +295,10 @@
       let anyValid = false;
       for (let i = 0; i < 256; i += 1) {
         const mm = Number(msg.depth_16x16_mm[i] || 0);
-        const ok = mm >= 60 && mm < 3500;
-        const d = ok ? Math.min(2.6, mm / 1000.0) : 0.05;
+        const ok = mm >= 60 && mm < 3400;
+        const d = ok ? Math.min(2.6, mm / 1000.0) : 0.0;
+        depthCellOk[i] = ok ? 1 : 0;
+        depthCellM[i] = d;
         if (ok) anyValid = true;
         const dir = depth16Dirs[i];
         depthMeshPos[i * 3] = dir.x * d;
@@ -244,15 +309,35 @@
         depthMeshCol[i * 3 + 1] = tmp.g;
         depthMeshCol[i * 3 + 2] = tmp.b;
       }
+      const validTris = [];
+      for (let r = 0; r < 15; r += 1) {
+        for (let c = 0; c < 15; c += 1) {
+          const i0 = r * 16 + c;
+          const i1 = i0 + 1;
+          const i2 = (r + 1) * 16 + c;
+          const i3 = i2 + 1;
+          if (depthCellOk[i0] && depthCellOk[i1] && depthCellOk[i2]) {
+            const dMin = Math.min(depthCellM[i0], depthCellM[i1], depthCellM[i2]);
+            const dMax = Math.max(depthCellM[i0], depthCellM[i1], depthCellM[i2]);
+            if (dMax - dMin <= 0.35) validTris.push(i0, i2, i1);
+          }
+          if (depthCellOk[i1] && depthCellOk[i2] && depthCellOk[i3]) {
+            const dMin = Math.min(depthCellM[i1], depthCellM[i2], depthCellM[i3]);
+            const dMax = Math.max(depthCellM[i1], depthCellM[i2], depthCellM[i3]);
+            if (dMax - dMin <= 0.35) validTris.push(i1, i2, i3);
+          }
+        }
+      }
+      depthMeshGeo.setIndex(validTris);
       depthMeshGeo.attributes.position.needsUpdate = true;
       depthMeshGeo.attributes.color.needsUpdate = true;
-      depthMesh.visible = anyValid;
+      depthMesh.visible = anyValid && validTris.length >= 3;
     } else {
       depthMesh.visible = false;
     }
   };
 
-  function bindToggleBtn(id, getter, setter, labelOn) {
+  function bindToggleBtn(id, getter, setter) {
     const btn = document.getElementById(id);
     if (!btn) return;
     btn.classList.toggle("active", getter());
@@ -262,9 +347,28 @@
       btn.blur();
     });
   }
-  bindToggleBtn("btnTwinFlatSq", () => showFlatSq, (v) => { showFlatSq = v; livePlanesGroup.visible = v; });
-  bindToggleBtn("btnTwinSurfel", () => showSurfelMap, (v) => { showSurfelMap = v; surfelMapGroup.visible = v; });
+  bindToggleBtn("btnTwinFlatSq", () => showWalls3d, (v) => { showWalls3d = v; walls3dGroup.visible = v; });
+  bindToggleBtn("btnTwinSurfel", () => showTsdfSurface, (v) => { showTsdfSurface = v; tsdfMeshGroup.visible = v; });
   bindToggleBtn("btnTwinDepthMesh", () => showDepthMesh, (v) => { showDepthMesh = v; depthMesh.visible = v; });
+
+  let tofYawDeg = 180;
+  const tofFlipBtn = document.getElementById("btnTwinTofFlip");
+  function syncTofYaw(deg) {
+    tofYawDeg = Number.isFinite(Number(deg)) ? Number(deg) : 180;
+    const flipped = Math.abs(((tofYawDeg + 180) % 360) - 180) > 90;
+    tofYawGroup.rotation.y = flipped ? Math.PI : 0;
+    if (tofFlipBtn) tofFlipBtn.classList.toggle("active", flipped);
+  }
+  if (tofFlipBtn) {
+    tofFlipBtn.addEventListener("click", () => {
+      const nextDeg = Math.abs(((tofYawDeg + 180) % 360) - 180) > 90 ? 0 : 180;
+      syncTofYaw(nextDeg);
+      if (typeof window.sendRover2wdWsCmd === "function") {
+        window.sendRover2wdWsCmd({ cmd: "set_tof_yaw", tof_yaw_deg: nextDeg });
+      }
+      tofFlipBtn.blur();
+    });
+  }
 
   const rayDirs = [];
   for (let r = 0; r < 8; r += 1) {
@@ -424,6 +528,7 @@
     targetQuat.setFromEuler(attEuler);
 
     const tofArr = Array.isArray(t.tof_mm) ? t.tof_mm : (Array.isArray(t.tof?.mm) ? t.tof.mm : null);
+    if (t.tof_yaw_deg !== undefined) syncTofYaw(t.tof_yaw_deg);
     if (tofArr) {
       const res = Number(t.tof_resolution ?? t.tof?.resolution ?? 64);
       const dim = res === 16 ? 4 : 8;

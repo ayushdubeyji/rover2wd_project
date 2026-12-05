@@ -500,14 +500,23 @@ class TestDashboardEndToEnd(unittest.TestCase):
             with client.websocket_connect("/ws") as ws:
                 ws.send_text(json.dumps({"cmd": "set_mode", "mode": 6}))
                 got_mode = False
-                for _ in range(30):
+                got_scene3d = False
+                for _ in range(45):
                     msg = json.loads(ws.receive_text())
                     if msg.get("type") == "telemetry" and msg.get("mode") == 6:
                         self.assertIn("imu_quat", msg)
                         self.assertEqual(msg.get("mode_name"), "AUTO_MAP")
                         got_mode = True
+                    elif msg.get("type") == "scene_3d":
+                        self.assertIn("walls_3d", msg)
+                        self.assertIn("tsdf_mesh", msg)
+                        self.assertIn("parallax_pts", msg)
+                        self.assertIn("imu_fusion", msg)
+                        got_scene3d = True
+                    if got_mode and got_scene3d:
                         break
                 self.assertTrue(got_mode)
+                self.assertTrue(got_scene3d)
 
     def test_08_s3_bridge_serial_framing_and_http_fallback(self) -> None:
         sys.path.insert(0, str(DASHBOARD_DIR))
@@ -588,6 +597,83 @@ class TestDashboardEndToEnd(unittest.TestCase):
             self.assertGreaterEqual(len(rt._http_cmd_queue), 1)
         finally:
             rt.close()
+
+    def test_09_imu_parallax_tsdf_walls_and_surface_extraction(self) -> None:
+        import math
+        import tempfile
+        from rover2wd_bridge.tof_3d_scanner import Tof3DScanner, build_ray_lut
+
+        scanner = Tof3DScanner()
+        rays = build_ray_lut(8, 45.0)
+        for k in range(85):
+            omega = 1.20
+            yaw = k * omega * 0.05
+            px = 0.12 * math.cos(yaw)
+            py = 0.12 * math.sin(yaw)
+            cy, sy = math.cos(yaw), math.sin(yaw)
+            ox, oy, oz = px + 0.05 * cy, py + 0.05 * sy, 0.155
+            tof = []
+            for idx in range(64):
+                dx, dy, dz = float(rays[idx, 0]), float(rays[idx, 1]), float(rays[idx, 2])
+                wx, wy = dx * cy - dy * sy, dx * sy + dy * cy
+                ts = []
+                for b in (-1.2, 1.2):
+                    if abs(wx) > 1e-4 and (b - ox) / wx > 0.1:
+                        ts.append((b - ox) / wx)
+                    if abs(wy) > 1e-4 and (b - oy) / wy > 0.1:
+                        ts.append((b - oy) / wy)
+                dist = min(ts) if ts else 2.5
+                zh = oz + dz * dist
+                tof.append(int(dist * 1000) if 0.02 < zh < 0.72 and dist < 3.0 else 0)
+            scanner.process_frame(
+                tof_mm=tof,
+                tof_resolution=8,
+                pose_x_m=px,
+                pose_y_m=py,
+                pose_yaw_rad=yaw,
+                gyro_xyz_radps=(0.0, 0.0, omega),
+                accel_xyz_mps2=(0.0, 0.0, 9.80665),
+                dt_sec=0.05,
+                linear_vel_mps=0.14,
+                angular_vel_radps=omega,
+                fuse_into_map=True,
+            )
+
+        # Stationary settle frames should engage ZUPT
+        for _ in range(5):
+            scanner.process_frame(
+                tof_mm=[1100] * 64,
+                tof_resolution=8,
+                pose_x_m=0.12,
+                pose_y_m=0.0,
+                pose_yaw_rad=0.0,
+                gyro_xyz_radps=(0.0, 0.0, 0.0),
+                accel_xyz_mps2=(0.0, 0.0, 9.80665),
+                dt_sec=0.05,
+                fuse_into_map=False,
+            )
+
+        snap = scanner.snapshot_scene_3d(max_surfels=120)
+        self.assertTrue(snap["imu_fusion"]["zupt"])
+        self.assertGreaterEqual(len(snap["walls_3d"]), 3)
+        self.assertGreater(len(snap["tsdf_mesh"]["v"]), 300)
+        self.assertGreater(len(snap["tsdf_mesh"]["i"]), 150)
+        self.assertGreater(len(snap["parallax_pts"]), 30)
+        with tempfile.TemporaryDirectory() as td:
+            glb = scanner.surfel_map.export_mesh(Path(td) / "room.glb", fmt="glb")
+            self.assertGreater(glb.stat().st_size, 1000)
+
+        # Verify 180-deg opposite ToF mount projects hits at -X_world when yaw=0
+        from rover2wd_bridge.tof_processing import TofFrustumProjector
+        proj_180 = TofFrustumProjector(mount_yaw_deg=180.0).project([1000] * 64, tof_resolution=64)
+        avg_x = sum(p[0] for p in proj_180.points_base) / max(1, len(proj_180.points_base))
+        self.assertLess(avg_x, -0.8)
+        sc_180 = Tof3DScanner(tof_yaw_deg=180.0)
+        sc_180.process_frame([1000] * 64, 8, pose_x_m=0.0, pose_y_m=0.0, pose_yaw_rad=0.0)
+        self.assertEqual(sc_180.snapshot_scene_3d()["tof_yaw_deg"], 180.0)
+        pts_180 = sc_180.latest_parallax_pts
+        self.assertGreater(len(pts_180), 0)
+        self.assertLess(sum(p[0] for p in pts_180) / len(pts_180), -0.8)
 
 
 if __name__ == "__main__":

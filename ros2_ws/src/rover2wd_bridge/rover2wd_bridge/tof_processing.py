@@ -72,6 +72,7 @@ class TofFrustumProjector:
         mount_y_m: float = DEFAULT_TOF_MOUNT_Y_M,
         mount_z_m: float = DEFAULT_TOF_MOUNT_Z_M,
         tof_pitch_deg: float = 0.0,
+        mount_yaw_deg: float = 0.0,
         fov_h_deg: float = DEFAULT_TOF_FOV_H_DEG,
         fov_v_deg: float = DEFAULT_TOF_FOV_V_DEG,
         min_z_base_m: float = DEFAULT_MIN_Z_BASE_M,
@@ -83,6 +84,7 @@ class TofFrustumProjector:
         self.mount_y_m = float(mount_y_m)
         self.mount_z_m = float(mount_z_m)
         self.tof_pitch_deg = float(tof_pitch_deg)
+        self.mount_yaw_deg = float(mount_yaw_deg)
         self.fov_h_deg = float(fov_h_deg)
         self.fov_v_deg = float(fov_v_deg)
         self.min_z_base_m = float(min_z_base_m)
@@ -95,6 +97,9 @@ class TofFrustumProjector:
 
     def set_pitch_deg(self, tof_pitch_deg: float) -> None:
         self.tof_pitch_deg = float(tof_pitch_deg)
+
+    def set_yaw_deg(self, mount_yaw_deg: float) -> None:
+        self.mount_yaw_deg = float(mount_yaw_deg)
 
     def project(
         self,
@@ -122,6 +127,9 @@ class TofFrustumProjector:
         pitch_rad = math.radians(self.tof_pitch_deg if tof_pitch_deg is None else tof_pitch_deg)
         cos_p = math.cos(pitch_rad)
         sin_p = math.sin(pitch_rad)
+        yaw_rad = math.radians(self.mount_yaw_deg)
+        cos_y = math.cos(yaw_rad)
+        sin_y = math.sin(yaw_rad)
 
         points_tof: list[tuple[float, float, float]] = []
         points_base: list[tuple[float, float, float]] = []
@@ -157,8 +165,10 @@ class TofFrustumProjector:
             y_rot = y_tof
             z_rot = -x_tof * sin_p + z_tof * cos_p
 
-            x_base = self.mount_x_m + x_rot
-            y_base = self.mount_y_m + y_rot
+            x_b = x_rot * cos_y - y_rot * sin_y
+            y_b = x_rot * sin_y + y_rot * cos_y
+            x_base = self.mount_x_m * cos_y - self.mount_y_m * sin_y + x_b
+            y_base = self.mount_x_m * sin_y + self.mount_y_m * cos_y + y_b
             z_base = self.mount_z_m + z_rot
 
             if z_base < self.min_z_base_m:
@@ -183,8 +193,8 @@ class TofFrustumProjector:
                 col_min_horiz_m[col] = math.inf
 
         step_rad = math.radians(self.fov_h_deg) / grid_dim
-        angle_min = col_azims[-1]
-        angle_max = col_azims[0]
+        angle_min = col_azims[-1] + yaw_rad
+        angle_max = col_azims[0] + yaw_rad
         scan_ranges = [col_min_horiz_m[grid_dim - 1 - i] for i in range(grid_dim)]
 
         half_cols = grid_dim // 2
