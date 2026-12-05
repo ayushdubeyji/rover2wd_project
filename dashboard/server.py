@@ -74,6 +74,8 @@ from rover2wd_bridge.protocol_codec import (
     PcToRoverTuning,
     RoverToAuxSensors,
     RoverToPcTelemetry,
+    RoverToS3Telemetry,
+    RoverToS3TofGrid,
     SerialPacketFramer,
     decode_packet,
     rover2wd_crc16,
@@ -154,6 +156,18 @@ def quat_to_rpy_rad(w: float, x: float, y: float, z: float) -> tuple[float, floa
     cosy_cosp = 1.0 - 2.0 * (y * y + z * z)
     yaw = math.atan2(siny_cosp, cosy_cosp)
     return (roll, pitch, yaw)
+
+
+def rpy_to_quat(roll: float, pitch: float, yaw: float) -> tuple[float, float, float, float]:
+    cr, sr = math.cos(0.5 * roll), math.sin(0.5 * roll)
+    cp, sp = math.cos(0.5 * pitch), math.sin(0.5 * pitch)
+    cy, sy = math.cos(0.5 * yaw), math.sin(0.5 * yaw)
+    return (
+        cr * cp * cy + sr * sp * sy,
+        sr * cp * cy - cr * sp * sy,
+        cr * sp * cy + sr * cp * sy,
+        cr * cp * sy - sr * sp * cy,
+    )
 
 
 def parse_mode_value(raw_mode: Any) -> int:
@@ -525,6 +539,19 @@ class StandaloneUdpRuntime:
         self._tx_sock: socket.socket | None = None
         self._serial_conn: Any = None
         self._serial_framer = SerialPacketFramer()
+        self._http_framer = SerialPacketFramer()
+        self._http_rx_queue: deque[Any] = deque(maxlen=64)
+        self._http_cmd_queue: deque[bytes] = deque(maxlen=8)
+        self._http_link_ip: str | None = None
+        self._http_link_role: str = ""
+        self._last_udp_rx_mono: float = 0.0
+        self._s3_telem: RoverToS3Telemetry | None = None
+        self._s3_grid: RoverToS3TofGrid | None = None
+        self._s3_last_telem_seq: int | None = None
+        self._s3_last_grid_seq: int | None = None
+        self._pc_last_telem_seq: int | None = None
+        self._enc_left_state: list[int | None] = [None, 0]
+        self._enc_right_state: list[int | None] = [None, 0]
         self._resolved_target_ip: str | None = None
         self._last_resolve_try: float = 0.0
         self.sim: MockRoverSim | None = None
@@ -548,6 +575,12 @@ class StandaloneUdpRuntime:
 
     def open(self) -> None:
         self._open_monotonic = time.monotonic()
+        if not self.enable_sim:
+            try:
+                socket.inet_aton(self._live_rover_ip)
+                self._http_link_ip = self._live_rover_ip
+            except OSError:
+                self._http_link_ip = None
 
         rx = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         rx.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -594,6 +627,19 @@ class StandaloneUdpRuntime:
                 pass
             self._serial_conn = None
         self._serial_framer.reset()
+        self._http_framer.reset()
+        self._http_rx_queue.clear()
+        self._http_cmd_queue.clear()
+        self._http_link_ip = None
+        self._http_link_role = ""
+        self._last_udp_rx_mono = 0.0
+        self._s3_telem = None
+        self._s3_grid = None
+        self._s3_last_telem_seq = None
+        self._s3_last_grid_seq = None
+        self._pc_last_telem_seq = None
+        self._enc_left_state = [None, 0]
+        self._enc_right_state = [None, 0]
         for sock in (self._rx_sock, self._tx_sock):
             if sock is not None:
                 try:
@@ -618,6 +664,82 @@ class StandaloneUdpRuntime:
                     self.state.connected = False
                 return
         self._send_udp(payload)
+        if (
+            not self.enable_sim
+            and self._http_link_ip
+            and (time.monotonic() - self._last_udp_rx_mono) >= 0.9
+        ):
+            self._http_cmd_queue.append(payload)
+
+    def ingest_http_bytes(self, raw: bytes, source_ip: str, role: str = "") -> int:
+        if not raw:
+            return 0
+        pkts = self._http_framer.feed(raw)
+        if pkts:
+            with self._io_lock:
+                if not self.enable_sim and source_ip:
+                    self._http_link_ip = source_ip
+                    self._http_link_role = role or self._http_link_role
+                    self.rover_ip = source_ip
+                    self._live_rover_ip = source_ip
+                    self._resolved_target_ip = source_ip
+                for pkt in pkts:
+                    self._http_rx_queue.append(pkt)
+        return len(pkts)
+
+    @staticmethod
+    def _unwrap_enc_lo(pair: list[int | None], val_lo: int) -> int:
+        prev = pair[0]
+        total = int(pair[1] or 0)
+        if prev is not None:
+            delta = ((int(val_lo) - prev + 0x8000) & 0xFFFF) - 0x8000
+            total += delta
+        pair[0] = int(val_lo)
+        pair[1] = total
+        return total
+
+    def _build_pc_from_s3(self, s3_t: RoverToS3Telemetry, now: float) -> RoverToPcTelemetry:
+        g = self._s3_grid
+        yaw_rad = wrap_angle_pi(math.radians(s3_t.yaw_cdeg * 0.01))
+        roll_rad = math.radians(g.roll_cdeg * 0.01) if g is not None else 0.0
+        pitch_rad = math.radians(g.pitch_cdeg * 0.01) if g is not None else 0.0
+        qw, qx, qy, qz = rpy_to_quat(roll_rad, pitch_rad, yaw_rad)
+        enc_l = self._unwrap_enc_lo(self._enc_left_state, g.enc_left_ticks_lo) if g is not None else int(self._enc_left_state[1] or 0)
+        enc_r = self._unwrap_enc_lo(self._enc_right_state, g.enc_right_ticks_lo) if g is not None else int(self._enc_right_state[1] or 0)
+        ang_radps = math.radians(s3_t.angular_vel_dps10 * 0.1)
+        tof_res = (g.resolution if g.resolution in (16, 64) else 64) if g is not None else 64
+        tof_cells = g.tof_mm() if g is not None else [ROVER2WD_TOF_INVALID_MM] * 64
+        return RoverToPcTelemetry(
+            seq=s3_t.seq,
+            timestamp_ms=int(now * 1000.0) & 0xFFFFFFFF,
+            mode=s3_t.mode,
+            status_flags=s3_t.status_flags,
+            wifi_channel=s3_t.wifi_channel,
+            tof_resolution=tof_res,
+            odom_x_m=s3_t.x_mm * 0.001,
+            odom_y_m=s3_t.y_mm * 0.001,
+            odom_yaw_rad=yaw_rad,
+            linear_vel_mps=s3_t.linear_vel_mms * 0.001,
+            angular_vel_radps=ang_radps,
+            enc_left_ticks=enc_l,
+            enc_right_ticks=enc_r,
+            pwm_left_permille=0,
+            pwm_right_permille=0,
+            quat_w=qw,
+            quat_x=qx,
+            quat_y=qy,
+            quat_z=qz,
+            gyro_x_radps=0.0,
+            gyro_y_radps=0.0,
+            gyro_z_radps=ang_radps,
+            accel_x_mps2=0.0,
+            accel_y_mps2=0.0,
+            accel_z_mps2=9.80665,
+            battery_mv=s3_t.battery_mv,
+            imu_i2c_addr=g.imu_i2c_addr if g is not None else 0,
+            mag_i2c_addr=g.mag_i2c_addr if g is not None else 0,
+            tof_mm=tof_cells,
+        )
 
     def _resolve_dest_ip(self) -> str:
         host = self.rover_ip
@@ -705,6 +827,36 @@ class StandaloneUdpRuntime:
         latest_pkt: RoverToPcTelemetry | None = None
         latest_aux: tuple[int, int, int, int, int] | None = None
         sender_ip: str | None = None
+        s3_updated = False
+        from_http_only = False
+
+        def _accept_decoded(pkt_obj: Any, src_ip: str | None, is_udp: bool, is_http: bool) -> None:
+            nonlocal latest_pkt, latest_aux, sender_ip, s3_updated, from_http_only
+            if isinstance(pkt_obj, RoverToAuxSensors):
+                latest_aux = (
+                    pkt_obj.rear_mm,
+                    pkt_obj.side_left_mm,
+                    pkt_obj.side_right_mm,
+                    pkt_obj.sensor_mask,
+                    pkt_obj.cliff_mask,
+                )
+            elif isinstance(pkt_obj, RoverToS3TofGrid):
+                self._s3_grid = pkt_obj
+                s3_updated = True
+                if src_ip:
+                    sender_ip = src_ip
+            elif isinstance(pkt_obj, RoverToS3Telemetry):
+                self._s3_telem = pkt_obj
+                s3_updated = True
+                if src_ip:
+                    sender_ip = src_ip
+            elif isinstance(pkt_obj, RoverToPcTelemetry):
+                latest_pkt = pkt_obj
+                from_http_only = is_http and not is_udp
+                if src_ip:
+                    sender_ip = src_ip
+            if is_udp:
+                self._last_udp_rx_mono = now
 
         if self._rx_sock is not None:
             for _ in range(32):
@@ -718,17 +870,7 @@ class StandaloneUdpRuntime:
                     decoded = decode_packet(raw, verify_crc=True)
                 except ValueError:
                     continue
-                if isinstance(decoded, RoverToAuxSensors):
-                    latest_aux = (
-                        decoded.rear_mm,
-                        decoded.side_left_mm,
-                        decoded.side_right_mm,
-                        decoded.sensor_mask,
-                        decoded.cliff_mask,
-                    )
-                elif isinstance(decoded, RoverToPcTelemetry):
-                    latest_pkt = decoded
-                    sender_ip = addr[0]
+                _accept_decoded(decoded, addr[0], is_udp=True, is_http=False)
 
         if self._serial_conn is not None:
             try:
@@ -736,22 +878,20 @@ class StandaloneUdpRuntime:
                 if n_avail > 0:
                     chunk = self._serial_conn.read(min(n_avail, 4096))
                     for pkt in self._serial_framer.feed(chunk):
-                        if isinstance(pkt, RoverToAuxSensors):
-                            latest_aux = (
-                                pkt.rear_mm,
-                                pkt.side_left_mm,
-                                pkt.side_right_mm,
-                                pkt.sensor_mask,
-                                pkt.cliff_mask,
-                            )
-                        elif isinstance(pkt, RoverToPcTelemetry):
-                            latest_pkt = pkt
+                        _accept_decoded(pkt, None, is_udp=False, is_http=False)
             except Exception:
                 try:
                     self._serial_conn.close()
                 except Exception:
                     pass
                 self._serial_conn = None
+
+        while self._http_rx_queue:
+            _accept_decoded(self._http_rx_queue.popleft(), self._http_link_ip, is_udp=False, is_http=True)
+
+        if latest_pkt is None and s3_updated and self._s3_telem is not None:
+            latest_pkt = self._build_pc_from_s3(self._s3_telem, now)
+            from_http_only = (self._serial_conn is None) and ((now - self._last_udp_rx_mono) >= 0.9)
 
         if latest_aux is not None:
             with self.state.lock:
@@ -772,12 +912,39 @@ class StandaloneUdpRuntime:
         if latest_pkt is None:
             return
 
-        if not self.enable_sim and sender_ip and sender_ip != self.rover_ip:
-            self.rover_ip = sender_ip
-            self._live_rover_ip = sender_ip
-            self._resolved_target_ip = sender_ip
+        if not self.enable_sim and sender_ip:
+            if not self._http_link_ip:
+                self._http_link_ip = sender_ip
+            if sender_ip != self.rover_ip:
+                self.rover_ip = sender_ip
+                self._live_rover_ip = sender_ip
+                self._resolved_target_ip = sender_ip
+                with self.state.lock:
+                    self.state.rover_ip = sender_ip
+
+        grid_seq_now = self._s3_grid.seq if (s3_updated and self._s3_grid is not None) else None
+        if from_http_only and not s3_updated and self._pc_last_telem_seq == latest_pkt.seq:
             with self.state.lock:
-                self.state.rover_ip = sender_ip
+                self.state.connected = True
+                self.state.last_rx_monotonic = now
+            return
+        if (
+            from_http_only
+            and s3_updated
+            and self._s3_telem is not None
+            and self._s3_last_telem_seq == self._s3_telem.seq
+            and self._s3_last_grid_seq == grid_seq_now
+        ):
+            with self.state.lock:
+                self.state.connected = True
+                self.state.last_rx_monotonic = now
+            return
+
+        if s3_updated and self._s3_telem is not None:
+            self._s3_last_telem_seq = self._s3_telem.seq
+            self._s3_last_grid_seq = grid_seq_now
+        elif not s3_updated:
+            self._pc_last_telem_seq = latest_pkt.seq
 
         if self._last_pkt_ts_ms is None:
             dt = 0.04
@@ -1966,7 +2133,7 @@ def create_dashboard_app(
                         pass
         return open_hosts
 
-    def _scan_lan_for_rover_http() -> tuple[str, int] | None:
+    def _scan_lan_for_rover_http() -> tuple[str, int, str] | None:
         prefixes: list[str] = []
         local_ip = ""
         try:
@@ -1993,6 +2160,7 @@ def create_dashboard_app(
             except OSError:
                 pass
 
+        s3_fallback: tuple[str, int, str] | None = None
         for pref in prefixes[:1]:
             ips = [f"{pref}.{i}" for i in range(2, 255) if f"{pref}.{i}" != local_ip]
             for ip in _fast_port80_hosts(ips):
@@ -2001,11 +2169,41 @@ def create_dashboard_app(
                         if resp.status != 200:
                             continue
                         data = json.loads(resp.read(1024).decode("utf-8", errors="ignore"))
-                        if data.get("ok") and data.get("hostname") == "rover2wd":
-                            return (ip, int(data.get("mode", MODE_MANUAL)))
+                        if not data.get("ok"):
+                            continue
+                        hname = str(data.get("hostname", "")).strip()
+                        if hname == "rover2wd":
+                            return (ip, int(data.get("mode", MODE_MANUAL)), hname)
+                        if hname == "rover2wd_s3" and s3_fallback is None:
+                            s3_fallback = (ip, int(data.get("mode", MODE_MANUAL)), hname)
                 except Exception:
                     continue
-        return None
+        return s3_fallback
+
+    def _http_exchange_once(target_ip: str, role: str, cmd_payloads: list[bytes]) -> bytes | None:
+        for payload in cmd_payloads:
+            try:
+                req = urllib.request.Request(
+                    f"http://{target_ip}/cmd",
+                    data=payload,
+                    headers={"Content-Type": "application/octet-stream"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req, timeout=0.25) as _:
+                    pass
+            except Exception:
+                break
+        try:
+            with urllib.request.urlopen(f"http://{target_ip}/telemetry.bin", timeout=0.35) as resp:
+                if resp.status == 200:
+                    return resp.read(512)
+                return b""
+        except urllib.error.HTTPError as he:
+            if he.code == 204:
+                return b""
+            return None
+        except Exception:
+            return None
 
     async def rover_lan_discovery_loop() -> None:
         if not isinstance(backend, StandaloneUdpRuntime) or sim_flag:
@@ -2020,9 +2218,11 @@ def create_dashboard_app(
                 continue
             found = await asyncio.to_thread(_scan_lan_for_rover_http)
             if found is not None:
-                found_ip, rover_mode = found
+                found_ip, rover_mode, host_role = found
                 with backend._io_lock:
                     if not backend.enable_sim and not backend.enable_serial:
+                        backend._http_link_ip = found_ip
+                        backend._http_link_role = host_role
                         backend.rover_ip = found_ip
                         backend._live_rover_ip = found_ip
                         backend._resolved_target_ip = found_ip
@@ -2039,6 +2239,44 @@ def create_dashboard_app(
                     backend._last_handshake_ts = 0.0
                 backend.transmit_tick()
 
+    async def http_bridge_loop() -> None:
+        if not isinstance(backend, StandaloneUdpRuntime) or sim_flag:
+            return
+        consec_err = 0
+        while True:
+            if backend.enable_sim or backend.enable_serial or backend._serial_conn is not None:
+                consec_err = 0
+                await asyncio.sleep(0.25)
+                continue
+            target_ip = backend._http_link_ip
+            if not target_ip or target_ip == "127.0.0.1":
+                consec_err = 0
+                await asyncio.sleep(0.25)
+                continue
+            now = time.monotonic()
+            if (now - backend._last_udp_rx_mono) < 0.9:
+                consec_err = 0
+                await asyncio.sleep(0.15)
+                continue
+            cmds: list[bytes] = []
+            with backend._io_lock:
+                while backend._http_cmd_queue:
+                    cmds.append(backend._http_cmd_queue.popleft())
+            raw = await asyncio.to_thread(_http_exchange_once, target_ip, backend._http_link_role, cmds)
+            if raw is None:
+                consec_err += 1
+                if consec_err >= 8:
+                    with backend._io_lock:
+                        backend._http_link_ip = None
+                        backend._http_link_role = ""
+                    consec_err = 0
+                await asyncio.sleep(0.25)
+                continue
+            consec_err = 0
+            if raw:
+                backend.ingest_http_bytes(raw, target_ip, backend._http_link_role)
+            await asyncio.sleep(0.065)
+
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
         backend.open()
@@ -2049,6 +2287,8 @@ def create_dashboard_app(
                 tasks.append(asyncio.create_task(standalone_io_loop(), name="standalone_udp_io"))
                 if not sim_flag and not serial_flag and discovery_port is not None:
                     tasks.append(asyncio.create_task(rover_lan_discovery_loop(), name="rover_lan_discovery"))
+                if not sim_flag and not serial_flag:
+                    tasks.append(asyncio.create_task(http_bridge_loop(), name="rover_http_bridge"))
             tasks.append(asyncio.create_task(ws_broadcast_loop(), name="ws_broadcast"))
             tasks.append(asyncio.create_task(discovery_loop(), name="lan_discovery"))
             if vio_ws_url:

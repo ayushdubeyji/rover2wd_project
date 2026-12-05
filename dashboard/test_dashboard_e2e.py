@@ -509,6 +509,86 @@ class TestDashboardEndToEnd(unittest.TestCase):
                         break
                 self.assertTrue(got_mode)
 
+    def test_08_s3_bridge_serial_framing_and_http_fallback(self) -> None:
+        sys.path.insert(0, str(DASHBOARD_DIR))
+        import server
+        from rover2wd_bridge.protocol_codec import (
+            PKT_ESPNOW_ROVER_AUX,
+            ROVER2WD_ESPNOW_MAGIC,
+            RoverToAuxSensors,
+            RoverToS3Telemetry,
+            RoverToS3TofGrid,
+            SerialPacketFramer,
+            PcToRoverCmd,
+        )
+        from rover2wd_bridge.serial_transport import _score_port
+
+        self.assertGreaterEqual(_score_port("COM14", "USB JTAG/serial debug unit", "USB VID:PID=303A:1001"), 12)
+        self.assertLess(_score_port("COM20", "USB Serial Device", "USB VID:PID=303A:4003 SER=S3ZERO-A7-PTT-001"), 0)
+
+        t_pkt = RoverToS3Telemetry(
+            seq=19,
+            x_mm=240,
+            y_mm=-120,
+            yaw_cdeg=4500,
+            mode=6,
+            wifi_channel=3,
+            status_flags=0x13,
+            battery_pct=88,
+            battery_mv=7920,
+            linear_vel_mms=180,
+            angular_vel_dps10=45,
+            min_front_mm=720,
+            left_clear_mm=900,
+            right_clear_mm=850,
+        ).pack()
+        g_pkt = RoverToS3TofGrid(
+            seq=11,
+            resolution=64,
+            imu_i2c_addr=0x68,
+            mag_i2c_addr=0x0D,
+            i2c_dev_count=3,
+            enc_left_ticks_lo=120,
+            enc_right_ticks_lo=135,
+            pitch_cdeg=150,
+            roll_cdeg=-100,
+            cells_2cm=[50] * 64,
+        ).pack()
+        a_pkt = RoverToAuxSensors(
+            seq=5,
+            rear_mm=650,
+            side_left_mm=820,
+            magic=ROVER2WD_ESPNOW_MAGIC,
+            pkt_type=PKT_ESPNOW_ROVER_AUX,
+        ).pack()
+
+        framer = SerialPacketFramer()
+        mixed = b"[ENC] Diag OK\r\n" + t_pkt + b"LOG\n" + g_pkt + a_pkt
+        out = framer.feed(mixed)
+        self.assertEqual(len(out), 3)
+        self.assertIsInstance(out[0], RoverToS3Telemetry)
+        self.assertIsInstance(out[1], RoverToS3TofGrid)
+        self.assertIsInstance(out[2], RoverToAuxSensors)
+
+        st = server.SharedDashboardState("udp_live", "192.168.0.155")
+        rt = server.StandaloneUdpRuntime(st, "192.168.0.155", cmd_port=0, telem_port=0, enable_sim=False, auto_serial=False)
+        try:
+            rt.open()
+            n_rx = rt.ingest_http_bytes(t_pkt + g_pkt + a_pkt, "192.168.0.155", "rover2wd_s3")
+            self.assertEqual(n_rx, 3)
+            rt.poll_rx()
+            snap = st.snapshot_telemetry()
+            self.assertTrue(snap["connected"])
+            self.assertEqual(snap["mode"], 6)
+            self.assertEqual(snap["tof_mm"][0], 1000)
+            self.assertEqual(snap["aux_sensors"]["rear_mm"], 650)
+
+            rt._last_udp_rx_mono = 0.0
+            rt._send_packet(PcToRoverCmd(seq=1, mode=6).pack())
+            self.assertGreaterEqual(len(rt._http_cmd_queue), 1)
+        finally:
+            rt.close()
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

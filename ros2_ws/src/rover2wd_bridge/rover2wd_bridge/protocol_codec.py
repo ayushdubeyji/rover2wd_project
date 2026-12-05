@@ -633,6 +633,12 @@ class RoverToS3TofGrid:
     pkt_type: int = PKT_ESPNOW_ROVER_TOF_GRID
     crc16: int = 0
 
+    def tof_mm(self) -> list[int]:
+        return [
+            ROVER2WD_TOF_INVALID_MM if c >= 255 else min(ROVER2WD_TOF_INVALID_MM, int(c) * 20)
+            for c in self.cells_2cm[:64]
+        ]
+
     def pack(self) -> bytes:
         cells = list(self.cells_2cm[:64]) + [255] * max(0, 64 - len(self.cells_2cm))
         body = _STRUCT_S3_TOF_GRID_BODY.pack(
@@ -796,16 +802,40 @@ class SerialPacketFramer:
         packets: list[PacketType] = []
         buf = self._buf
         while len(buf) >= 2:
-            sof_idx = buf.find(ROVER2WD_SOF0)
-            if sof_idx < 0:
+            idx_a5 = buf.find(ROVER2WD_SOF0)
+            idx_a7 = buf.find(ROVER2WD_ESPNOW_MAGIC)
+            if idx_a5 < 0 and idx_a7 < 0:
                 buf.clear()
                 break
+            sof_idx = idx_a7 if idx_a5 < 0 else (idx_a5 if idx_a7 < 0 else min(idx_a5, idx_a7))
             if sof_idx > 0:
                 del buf[:sof_idx]
             if len(buf) < 2:
                 break
 
-            b1 = buf[1]
+            b0, b1 = buf[0], buf[1]
+            if b0 == ROVER2WD_ESPNOW_MAGIC:
+                if b1 == PKT_ESPNOW_ROVER_TELEM:
+                    exp_len = SIZE_ROVER_TO_S3_TELEM
+                elif b1 == PKT_ESPNOW_ROVER_TOF_GRID:
+                    exp_len = SIZE_ROVER_TO_S3_TOF_GRID
+                elif b1 == PKT_ESPNOW_ROVER_AUX:
+                    exp_len = SIZE_ROVER_TO_AUX_SENSORS
+                elif b1 == PKT_ESPNOW_S3_CMD:
+                    exp_len = SIZE_S3_TO_ROVER_CMD
+                else:
+                    del buf[:1]
+                    continue
+                if len(buf) < exp_len:
+                    break
+                try:
+                    packets.append(decode_packet(memoryview(buf)[:exp_len], verify_crc=True))
+                    del buf[:exp_len]
+                    continue
+                except ValueError:
+                    del buf[:1]
+                    continue
+
             if b1 == PKT_ROVER_TO_PC_AUX:
                 if len(buf) < SIZE_ROVER_TO_AUX_SENSORS:
                     break

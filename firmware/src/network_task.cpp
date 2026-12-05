@@ -3,6 +3,7 @@
 #include <Arduino.h>
 #include <ArduinoOTA.h>
 #include <ESPmDNS.h>
+#include <Preferences.h>
 #include <Update.h>
 #include <WebServer.h>
 #include <WiFi.h>
@@ -51,6 +52,19 @@ volatile bool g_force_immediate_s3_reply = false;
 
 uint8_t g_registered_peer_mac[6] = {0, 0, 0, 0, 0, 0};
 static const uint8_t kBroadcastMac[6] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
+uint8_t g_espnow_home_ch = 1;
+volatile uint8_t g_pending_espnow_ch = 0;
+
+void persistEspNowHomeCh(uint8_t ch) {
+  if (ch < 1u || ch > 13u) return;
+  if (ch == g_espnow_home_ch) return;
+  g_espnow_home_ch = ch;
+  Preferences p;
+  if (p.begin("r2wd_net", false)) {
+    p.putUChar("esp_ch", ch);
+    p.end();
+  }
+}
 
 int16_t clampI16(float v) {
   if (v < -32767.0f) return -32767;
@@ -137,9 +151,40 @@ void handleStatusGet() {
   g_http.send(200, "application/json", json);
 }
 
+bool dispatchPcPacket(const uint8_t* buf, size_t read_len, uint32_t now_ms);
+void buildPcTelemetryPacket(const SharedCore1Metrics& m, uint8_t wifi_ch, uint32_t now_ms, RoverToPcTelemetry& pkt);
+void buildPcAuxPacket(const SharedCore1Metrics& m, RoverToAuxSensors& pkt);
+
 void setupHttpServer() {
   g_http.on("/status", HTTP_OPTIONS, handleOptionsCors);
   g_http.on("/status", HTTP_GET, handleStatusGet);
+  g_http.on("/telemetry.bin", HTTP_OPTIONS, handleOptionsCors);
+  g_http.on("/telemetry.bin", HTTP_GET, []() {
+    addCorsHeaders();
+    g_http.sendHeader("Cache-Control", "no-store");
+    const SharedCore1Metrics m = RoverState::getCore1Metrics();
+    const uint8_t wifi_ch = getActiveWifiChannel();
+    const uint32_t now_ms = millis();
+    uint8_t buf[sizeof(RoverToPcTelemetry) + sizeof(RoverToAuxSensors)];
+    RoverToPcTelemetry telem;
+    buildPcTelemetryPacket(m, wifi_ch, now_ms, telem);
+    RoverToAuxSensors aux;
+    buildPcAuxPacket(m, aux);
+    memcpy(buf, &telem, sizeof(telem));
+    memcpy(buf + sizeof(telem), &aux, sizeof(aux));
+    g_http.send_P(200, "application/octet-stream", reinterpret_cast<const char*>(buf), sizeof(buf));
+  });
+  g_http.on("/cmd", HTTP_OPTIONS, handleOptionsCors);
+  g_http.on("/cmd", HTTP_POST, []() {
+    addCorsHeaders();
+    const String& body = g_http.arg("plain");
+    const uint32_t now_ms = millis();
+    const bool ok = dispatchPcPacket(reinterpret_cast<const uint8_t*>(body.c_str()), body.length(), now_ms);
+    if (ok) {
+      g_last_udp_rx_ms = now_ms;
+    }
+    g_http.send(ok ? 200 : 400, "application/json", ok ? "{\"ok\":true}" : "{\"ok\":false}");
+  });
   g_http.on("/update", HTTP_OPTIONS, handleOptionsCors);
   g_http.on(
       "/update",
@@ -200,6 +245,9 @@ void onEspNowRecv(const esp_now_recv_info_t* recv_info, const uint8_t* data, int
   g_espnow_rx_packets = g_espnow_rx_packets + 1u;
   g_last_s3_rx_ms = rx_ms;
   g_force_immediate_s3_reply = true;
+  if (pkt.wifi_channel_hint >= 1u && pkt.wifi_channel_hint <= 13u) {
+    g_pending_espnow_ch = pkt.wifi_channel_hint;
+  }
   RoverState::applyS3Cmd(pkt, recv_info->src_addr, rx_ms);
 }
 
@@ -569,14 +617,15 @@ void startNetworkServicesOnce() {
 }
 #endif
 
-void parkEspNowCh1() {
+void parkEspNowOnCh(uint8_t ch) {
+  if (ch < 1u || ch > 13u) ch = 1u;
   WiFi.setAutoReconnect(false);
   esp_wifi_scan_stop();
   esp_wifi_disconnect();
   WiFi.disconnect(false, false);
   delay(40);
   esp_wifi_set_promiscuous(true);
-  esp_wifi_set_channel(1, WIFI_SECOND_CHAN_NONE);
+  esp_wifi_set_channel(ch, WIFI_SECOND_CHAN_NONE);
   esp_wifi_set_promiscuous(false);
   WiFi.setTxPower(WIFI_POWER_11dBm);
   g_last_udp_rx_ms = 0;
@@ -585,6 +634,14 @@ void parkEspNowCh1() {
 }
 
 void core0TaskEntry(void*) {
+  {
+    Preferences p;
+    if (p.begin("r2wd_net", true)) {
+      const uint8_t saved = p.getUChar("esp_ch", 1u);
+      p.end();
+      if (saved >= 1u && saved <= 13u) g_espnow_home_ch = saved;
+    }
+  }
   WiFi.persistent(false);
   WiFi.mode(WIFI_STA);
   WiFi.setTxPower(WIFI_POWER_11dBm);
@@ -593,16 +650,16 @@ void core0TaskEntry(void*) {
   esp_wifi_set_ps(WIFI_PS_NONE);
   WiFi.setHostname(ROVER_MDNS_HOSTNAME);
 
-  parkEspNowCh1();
+  parkEspNowOnCh(g_espnow_home_ch);
 #if ROVER_ENABLE_WIFI
   if (isWifiConfigured()) {
-    Serial.printf("[NET] Booted on ESP-NOW Ch 1; Wi-Fi '%s' auto-failover armed when S3 offline\n",
-                  ROVER_WIFI_SSID);
+    Serial.printf("[NET] Booted on ESP-NOW Ch %u; Wi-Fi '%s' auto-failover armed when S3 offline\n",
+                  g_espnow_home_ch, ROVER_WIFI_SSID);
   } else {
-    Serial.println("[NET] Wi-Fi not configured -> ESP-NOW locked on Ch 1");
+    Serial.printf("[NET] Wi-Fi not configured -> ESP-NOW locked on Ch %u\n", g_espnow_home_ch);
   }
 #else
-  Serial.println("[NET] Wi-Fi OFF -> pure ESP-NOW locked on Ch 1");
+  Serial.printf("[NET] Wi-Fi OFF -> pure ESP-NOW locked on Ch %u\n", g_espnow_home_ch);
 #endif
 
   if (esp_now_init() == ESP_OK) {
@@ -639,6 +696,8 @@ void core0TaskEntry(void*) {
   uint32_t last_s3_grid_ms = 0;
   uint32_t last_s3_aux_ms = 0;
   uint32_t last_espnow_any_tx_ms = 0;
+  uint32_t last_probe_hop_ms = 0;
+  uint8_t probe_step = 0;
 
   for (;;) {
     const uint32_t now_ms = millis();
@@ -646,6 +705,22 @@ void core0TaskEntry(void*) {
       processSerialRx(now_ms);
     }
     const SharedCore1Metrics m = RoverState::getCore1Metrics();
+
+    const uint8_t hint_ch = g_pending_espnow_ch;
+    if (hint_ch >= 1u && hint_ch <= 13u) {
+      g_pending_espnow_ch = 0;
+      persistEspNowHomeCh(hint_ch);
+#if ROVER_ENABLE_WIFI
+      if (failover.phase == NetworkFailover::Phase::ESP_NOW_PRIMARY) {
+        if (getActiveWifiChannel() != hint_ch) {
+          esp_wifi_set_promiscuous(true);
+          esp_wifi_set_channel(hint_ch, WIFI_SECOND_CHAN_NONE);
+          esp_wifi_set_promiscuous(false);
+        }
+      }
+#endif
+    }
+
 #if ROVER_ENABLE_WIFI
     const bool wifi_connected = (WiFi.status() == WL_CONNECTED);
 
@@ -669,14 +744,32 @@ void core0TaskEntry(void*) {
       WiFi.setAutoReconnect(true);
       WiFi.setTxPower(WIFI_POWER_11dBm);
       startNetworkServicesOnce();
+      persistEspNowHomeCh(getActiveWifiChannel());
       const IPAddress ip = WiFi.localIP();
       Serial.printf("[NET] Wi-Fi connected! SSID='%s' IP=%u.%u.%u.%u Ch=%u RSSI=%d\n",
                     ROVER_WIFI_SSID, ip[0], ip[1], ip[2], ip[3],
                     getActiveWifiChannel(), WiFi.RSSI());
     } else if (action == NetworkFailover::Action::PARK_ESPNOW_CH1) {
-      parkEspNowCh1();
+      parkEspNowOnCh(g_espnow_home_ch);
       prev_wifi_connected = false;
-      Serial.println("[NET] S3 online / Wi-Fi dropped -> Wi-Fi OFF, ESP-NOW Ch 1");
+      Serial.printf("[NET] S3 online / Wi-Fi dropped -> Wi-Fi OFF, ESP-NOW Ch %u\n", g_espnow_home_ch);
+    }
+
+    const bool s3_unlinked_now = (g_last_s3_rx_ms == 0u) || ((now_ms - g_last_s3_rx_ms) >= 1200u);
+    if (failover.phase == NetworkFailover::Phase::ESP_NOW_PRIMARY && s3_unlinked_now && !g_ota_in_progress && (now_ms - last_probe_hop_ms) >= 190u) {
+      last_probe_hop_ms = now_ms;
+      const uint8_t prio[5] = {g_espnow_home_ch, 1u, 3u, 6u, 11u};
+      uint8_t next_ch = prio[probe_step % 6u];
+      if ((probe_step % 6u) == 5u) {
+        next_ch = static_cast<uint8_t>(((probe_step / 6u) % 13u) + 1u);
+      }
+      ++probe_step;
+      if (next_ch >= 1u && next_ch <= 13u && getActiveWifiChannel() != next_ch) {
+        esp_wifi_set_promiscuous(true);
+        esp_wifi_set_channel(next_ch, WIFI_SECOND_CHAN_NONE);
+        esp_wifi_set_promiscuous(false);
+        g_force_immediate_s3_reply = true;
+      }
     }
 
     const bool wifi_allowed = (failover.phase == NetworkFailover::Phase::WIFI_ONLINE);
@@ -684,6 +777,7 @@ void core0TaskEntry(void*) {
       WiFi.setAutoReconnect(true);
       WiFi.setTxPower(WIFI_POWER_11dBm);
       startNetworkServicesOnce();
+      persistEspNowHomeCh(getActiveWifiChannel());
       const IPAddress ip = WiFi.localIP();
       Serial.printf("[NET] Wi-Fi reconnected! SSID='%s' IP=%u.%u.%u.%u Ch=%u RSSI=%d\n",
                     ROVER_WIFI_SSID, ip[0], ip[1], ip[2], ip[3],
