@@ -573,10 +573,15 @@ void parkEspNowCh1() {
   WiFi.setAutoReconnect(false);
   esp_wifi_scan_stop();
   esp_wifi_disconnect();
+  WiFi.disconnect(false, false);
   delay(40);
   esp_wifi_set_promiscuous(true);
   esp_wifi_set_channel(1, WIFI_SECOND_CHAN_NONE);
   esp_wifi_set_promiscuous(false);
+  WiFi.setTxPower(WIFI_POWER_11dBm);
+  g_last_udp_rx_ms = 0;
+  g_has_pc_ip = false;
+  g_force_immediate_s3_reply = true;
 }
 
 void core0TaskEntry(void*) {
@@ -657,10 +662,12 @@ void core0TaskEntry(void*) {
     const NetworkFailover::Action action = failover.step(fin);
     if (action == NetworkFailover::Action::START_WIFI) {
       WiFi.setAutoReconnect(false);
+      WiFi.setTxPower(WIFI_POWER_11dBm);
       WiFi.begin(ROVER_WIFI_SSID, ROVER_WIFI_PASSWORD);
       Serial.printf("[NET] S3 offline -> auto-connecting Wi-Fi '%s'...\n", ROVER_WIFI_SSID);
     } else if (action == NetworkFailover::Action::ON_WIFI_CONNECTED) {
       WiFi.setAutoReconnect(true);
+      WiFi.setTxPower(WIFI_POWER_11dBm);
       startNetworkServicesOnce();
       const IPAddress ip = WiFi.localIP();
       Serial.printf("[NET] Wi-Fi connected! SSID='%s' IP=%u.%u.%u.%u Ch=%u RSSI=%d\n",
@@ -668,20 +675,23 @@ void core0TaskEntry(void*) {
                     getActiveWifiChannel(), WiFi.RSSI());
     } else if (action == NetworkFailover::Action::PARK_ESPNOW_CH1) {
       parkEspNowCh1();
-      Serial.println("[NET] Wi-Fi unavailable -> parked on ESP-NOW Ch 1");
+      prev_wifi_connected = false;
+      Serial.println("[NET] S3 online / Wi-Fi dropped -> Wi-Fi OFF, ESP-NOW Ch 1");
     }
 
-    if (wifi_connected && !prev_wifi_connected && action != NetworkFailover::Action::ON_WIFI_CONNECTED) {
+    const bool wifi_allowed = (failover.phase == NetworkFailover::Phase::WIFI_ONLINE);
+    if (wifi_allowed && wifi_connected && !prev_wifi_connected && action != NetworkFailover::Action::ON_WIFI_CONNECTED) {
       WiFi.setAutoReconnect(true);
+      WiFi.setTxPower(WIFI_POWER_11dBm);
       startNetworkServicesOnce();
       const IPAddress ip = WiFi.localIP();
       Serial.printf("[NET] Wi-Fi reconnected! SSID='%s' IP=%u.%u.%u.%u Ch=%u RSSI=%d\n",
                     ROVER_WIFI_SSID, ip[0], ip[1], ip[2], ip[3],
                     getActiveWifiChannel(), WiFi.RSSI());
     }
-    prev_wifi_connected = wifi_connected;
+    prev_wifi_connected = wifi_allowed && wifi_connected;
 
-    if (wifi_connected) {
+    if (wifi_allowed && wifi_connected) {
       startNetworkServicesOnce();
       ArduinoOTA.handle();
       g_http.handleClient();
@@ -690,6 +700,7 @@ void core0TaskEntry(void*) {
       }
     }
 #else
+    const bool wifi_allowed = false;
     const bool wifi_connected = false;
 #endif
 
@@ -699,9 +710,9 @@ void core0TaskEntry(void*) {
     SharedNetworkStatus net_st;
     net_st.wifi_channel = wifi_ch;
     net_st.espnow_ready = g_espnow_ready;
-    net_st.wifi_connected = wifi_connected;
-    net_st.wifi_rssi = wifi_connected ? static_cast<int8_t>(WiFi.RSSI()) : -127;
-    net_st.local_ip_u32 = wifi_connected ? static_cast<uint32_t>(WiFi.localIP()) : 0u;
+    net_st.wifi_connected = wifi_allowed && wifi_connected;
+    net_st.wifi_rssi = (wifi_allowed && wifi_connected) ? static_cast<int8_t>(WiFi.RSSI()) : -127;
+    net_st.local_ip_u32 = (wifi_allowed && wifi_connected) ? static_cast<uint32_t>(WiFi.localIP()) : 0u;
     net_st.udp_rx_packets = g_udp_rx_packets + g_serial_rx_packets;
     net_st.espnow_rx_packets = g_espnow_rx_packets;
     RoverState::publishNetworkStatus(net_st);
@@ -724,7 +735,7 @@ void core0TaskEntry(void*) {
                                           ? RoverConfig::TELEM_INTERVAL_HIGHSPEED_MS
                                           : RoverConfig::TELEM_INTERVAL_NORMAL_MS;
 
-      if (wifi_connected && g_services_started) {
+      if (wifi_allowed && wifi_connected && g_services_started) {
         const bool pc_link_fresh = g_has_pc_ip && ((now_ms - g_last_udp_rx_ms) <= 4500u);
         const IPAddress bcast_ip = (~WiFi.subnetMask()) | WiFi.localIP();
         if (pc_link_fresh) {
@@ -764,18 +775,19 @@ void core0TaskEntry(void*) {
                                (has_peer && (now_ms - last_s3_telem_ms) >= RoverConfig::ESPNOW_TELEM_INTERVAL_MS) ||
                                due_bcast;
         const uint32_t grid_interval = has_peer ? 80u : 400u;
-        const bool rf_slot_free = imm || ((now_ms - last_espnow_any_tx_ms) >= 12u);
+        const uint32_t espnow_slot_ms = TofManager::isUploading() ? 100u : 12u;
+        const bool rf_slot_free = imm || ((now_ms - last_espnow_any_tx_ms) >= espnow_slot_ms);
 
         if (telem_due && rf_slot_free) {
           last_s3_telem_ms = now_ms;
           last_espnow_any_tx_ms = now_ms;
           if (due_bcast) last_s3_bcast_ms = now_ms;
           sendS3Telemetry(m, wifi_ch, imm || due_bcast);
-        } else if ((now_ms - last_s3_grid_ms) >= grid_interval && (now_ms - last_espnow_any_tx_ms) >= 12u) {
+        } else if ((now_ms - last_s3_grid_ms) >= grid_interval && (now_ms - last_espnow_any_tx_ms) >= espnow_slot_ms) {
           last_s3_grid_ms = now_ms;
           last_espnow_any_tx_ms = now_ms;
           sendS3TofGrid(m, !has_peer);
-        } else if ((now_ms - last_s3_aux_ms) >= 100u && (now_ms - last_espnow_any_tx_ms) >= 12u) {
+        } else if ((now_ms - last_s3_aux_ms) >= 100u && (now_ms - last_espnow_any_tx_ms) >= espnow_slot_ms) {
           last_s3_aux_ms = now_ms;
           last_espnow_any_tx_ms = now_ms;
           sendS3AuxSensors(m, !has_peer);

@@ -41,8 +41,11 @@ uint16_t g_shared_left_clear = ROVER2WD_TOF_INVALID_MM;
 uint16_t g_shared_right_clear = ROVER2WD_TOF_INVALID_MM;
 
 uint32_t effectiveWireClock() {
-  if (g_runtime_dropout_count > 0u && g_target_i2c_hz > 200000u) {
-    return 200000u;
+  if (g_runtime_dropout_count >= 2u && g_target_i2c_hz > 100000u) {
+    return 100000u;
+  }
+  if (g_runtime_dropout_count >= 1u && g_target_i2c_hz > 150000u) {
+    return 150000u;
   }
   return g_target_i2c_hz;
 }

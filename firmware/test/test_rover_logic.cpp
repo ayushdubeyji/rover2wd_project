@@ -1002,6 +1002,20 @@ void testS3OfflineWifiFailoverStateMachine() {
   assert(fsm.step(in) == NetworkFailover::Action::PARK_ESPNOW_CH1);
   assert(fsm.phase == NetworkFailover::Phase::ESP_NOW_PRIMARY);
 
+  // If S3 reconnects while Wi-Fi is online -> turn Wi-Fi off & park ESP-NOW Ch 1 immediately
+  in.last_s3_rx_ms = 39600u;
+  in.now_ms = 55000u;
+  assert(fsm.step(in) == NetworkFailover::Action::START_WIFI);
+  assert(fsm.phase == NetworkFailover::Phase::WIFI_CONNECTING);
+  in.now_ms = 56000u;
+  in.wifi_connected = true;
+  assert(fsm.step(in) == NetworkFailover::Action::ON_WIFI_CONNECTED);
+  assert(fsm.phase == NetworkFailover::Phase::WIFI_ONLINE);
+  in.last_s3_rx_ms = 56200u;
+  in.now_ms = 56300u;
+  assert(fsm.step(in) == NetworkFailover::Action::PARK_ESPNOW_CH1);
+  assert(fsm.phase == NetworkFailover::Phase::ESP_NOW_PRIMARY);
+
   printf("PASS testS3OfflineWifiFailoverStateMachine\n");
 }
 

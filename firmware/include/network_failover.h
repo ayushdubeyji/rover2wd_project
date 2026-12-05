@@ -67,6 +67,13 @@ struct State {
       }
 
       case Phase::WIFI_CONNECTING: {
+        const bool s3_active = (in.last_s3_rx_ms != 0u) && ((in.now_ms - in.last_s3_rx_ms) < S3_OFFLINE_TIMEOUT_MS);
+        if (s3_active && !in.ota_active) {
+          phase = Phase::ESP_NOW_PRIMARY;
+          wifi_lost_since_ms = 0;
+          next_retry_ms = in.now_ms + WIFI_RETRY_BACKOFF_MS;
+          return Action::PARK_ESPNOW_CH1;
+        }
         if (in.wifi_connected) {
           phase = Phase::WIFI_ONLINE;
           wifi_lost_since_ms = 0;
@@ -81,6 +88,13 @@ struct State {
       }
 
       case Phase::WIFI_ONLINE: {
+        const bool s3_active = (in.last_s3_rx_ms != 0u) && ((in.now_ms - in.last_s3_rx_ms) < S3_OFFLINE_TIMEOUT_MS);
+        if (s3_active && !in.ota_active) {
+          phase = Phase::ESP_NOW_PRIMARY;
+          wifi_lost_since_ms = 0;
+          next_retry_ms = in.now_ms + WIFI_RETRY_BACKOFF_MS;
+          return Action::PARK_ESPNOW_CH1;
+        }
         if (in.wifi_connected) {
           wifi_lost_since_ms = 0;
           return Action::NONE;

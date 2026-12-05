@@ -8,7 +8,7 @@ static constexpr uint8_t PIN_ONBOARD_LED = 22;
 
 static constexpr uint8_t PIN_I2C_SDA = 19;
 static constexpr uint8_t PIN_I2C_SCL = 23;
-static constexpr uint32_t I2C_CLOCK_DEFAULT_HZ = 250000u;
+static constexpr uint32_t I2C_CLOCK_DEFAULT_HZ = 200000u;
 static constexpr uint32_t I2C_CLOCK_FAST_HZ = 1000000u;
 static constexpr uint8_t PIN_TOF_LPN = 18;
 static constexpr uint8_t PIN_FRONT_US_TRIG = 4;
@@ -41,7 +41,7 @@ static constexpr uint32_t DRV_SOFT_START_RAMP_MS = 280u;
 static constexpr uint32_t DRV_DECEL_RAMP_MS = 180u;
 static constexpr uint32_t DRV_REVERSE_DEADTIME_MS = 160u;
 static constexpr uint32_t DRV_LAUNCH_STAGGER_MS = 45u;
-static constexpr uint32_t TOF_STALL_TIMEOUT_MS = 1000u;
+static constexpr uint32_t TOF_STALL_TIMEOUT_MS = 1500u;
 
 static constexpr uint8_t PIN_ENC_LEFT_DO = 32;
 static constexpr uint8_t PIN_ENC_RIGHT_DO = 33;

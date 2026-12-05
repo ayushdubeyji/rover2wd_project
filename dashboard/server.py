@@ -1783,7 +1783,7 @@ def create_dashboard_app(
         flags = (1 if snap["connected"] else 0) | ((1 if snap.get("mode") == MODE_AUTO_MAP else 0) << 1)
 
         header = struct.pack(
-            "<4sHHhhHhHhhhHH",
+            "<4sHHhhHhhhHHHH",
             b"S3MP",
             64,
             64,
