@@ -533,6 +533,7 @@ class StandaloneUdpRuntime:
 
         rx = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         rx.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        rx.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
         bind_host = "127.0.0.1" if self.enable_sim else "0.0.0.0"
         rx.bind((bind_host, self.telem_port))
         rx.setblocking(False)
@@ -614,10 +615,11 @@ class StandaloneUdpRuntime:
         return self._resolved_target_ip or "255.255.255.255"
 
     def _send_udp(self, payload: bytes) -> None:
-        if self._tx_sock is None:
+        sock = self._rx_sock if (not self.enable_sim and self._rx_sock is not None) else self._tx_sock
+        if sock is None:
             return
         try:
-            self._tx_sock.sendto(payload, (self._resolve_dest_ip(), self.cmd_port))
+            sock.sendto(payload, (self._resolve_dest_ip(), self.cmd_port))
         except OSError:
             pass
 
@@ -959,6 +961,15 @@ class StandaloneUdpRuntime:
                     should_send = True
 
             if not should_send and not link_alive and (now - self._last_handshake_ts) >= 1.0:
+                self._last_handshake_ts = now
+                should_send = True
+            elif (
+                not should_send
+                and link_alive
+                and not self.enable_sim
+                and not self.enable_serial
+                and (now - self._last_handshake_ts) >= 3.5
+            ):
                 self._last_handshake_ts = now
                 should_send = True
 
@@ -1677,6 +1688,82 @@ def create_dashboard_app(
             except Exception:
                 await asyncio.sleep(2.0)
 
+    def _scan_lan_for_rover_http() -> tuple[str, int] | None:
+        from concurrent.futures import ThreadPoolExecutor
+
+        prefixes: list[str] = []
+        try:
+            probe_s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            try:
+                probe_s.connect(("192.168.0.1", 80))
+                local_ip = probe_s.getsockname()[0]
+            finally:
+                probe_s.close()
+            if local_ip and not local_ip.startswith(("127.", "169.254.")):
+                parts = local_ip.split(".")
+                if len(parts) == 4:
+                    prefixes.append(".".join(parts[:3]))
+        except OSError:
+            pass
+        if not prefixes:
+            try:
+                for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+                    ip = str(info[4][0])
+                    if not ip.startswith(("127.", "169.254.")):
+                        pref = ".".join(ip.split(".")[:3])
+                        if pref not in prefixes:
+                            prefixes.append(pref)
+            except OSError:
+                pass
+
+        def _probe(ip: str) -> tuple[str, int] | None:
+            try:
+                with urllib.request.urlopen(f"http://{ip}/status", timeout=0.35) as resp:
+                    if resp.status != 200:
+                        return None
+                    data = json.loads(resp.read(1024).decode("utf-8", errors="ignore"))
+                    if data.get("ok") and data.get("hostname") == "rover2wd":
+                        return (ip, int(data.get("mode", MODE_MANUAL)))
+            except Exception:
+                return None
+            return None
+
+        for pref in prefixes[:2]:
+            ips = [f"{pref}.{i}" for i in range(2, 255)]
+            with ThreadPoolExecutor(max_workers=48) as pool:
+                for res in pool.map(_probe, ips):
+                    if res is not None:
+                        return res
+        return None
+
+    async def rover_lan_discovery_loop() -> None:
+        if not isinstance(backend, StandaloneUdpRuntime) or sim_flag:
+            return
+        while True:
+            await asyncio.sleep(1.5)
+            if backend.enable_sim or backend.enable_serial:
+                await asyncio.sleep(3.5)
+                continue
+            snap = shared_state.snapshot_telemetry()
+            if snap.get("connected"):
+                await asyncio.sleep(4.0)
+                continue
+            found = await asyncio.to_thread(_scan_lan_for_rover_http)
+            if found is not None:
+                found_ip, rover_mode = found
+                with backend._io_lock:
+                    if not backend.enable_sim and not backend.enable_serial:
+                        backend.rover_ip = found_ip
+                        backend._live_rover_ip = found_ip
+                        backend._resolved_target_ip = found_ip
+                        with shared_state.lock:
+                            shared_state.rover_ip = found_ip
+                with backend._cmd_lock:
+                    backend._desired_mode = rover_mode
+                    backend._last_handshake_ts = 0.0
+                backend.transmit_tick()
+            await asyncio.sleep(5.0)
+
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
         backend.open()
@@ -1685,6 +1772,8 @@ def create_dashboard_app(
         try:
             if isinstance(backend, StandaloneUdpRuntime):
                 tasks.append(asyncio.create_task(standalone_io_loop(), name="standalone_udp_io"))
+                if not sim_flag and not serial_flag and discovery_port is not None:
+                    tasks.append(asyncio.create_task(rover_lan_discovery_loop(), name="rover_lan_discovery"))
             tasks.append(asyncio.create_task(ws_broadcast_loop(), name="ws_broadcast"))
             tasks.append(asyncio.create_task(discovery_loop(), name="lan_discovery"))
             if vio_ws_url:
