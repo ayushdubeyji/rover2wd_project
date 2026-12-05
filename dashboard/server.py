@@ -6,6 +6,7 @@ import json
 import math
 import os
 from pathlib import Path
+import select
 import socket
 import struct
 import sys
@@ -547,8 +548,6 @@ class StandaloneUdpRuntime:
 
     def open(self) -> None:
         self._open_monotonic = time.monotonic()
-        self._discovery_inflight = False
-        self._last_discovery_try = 0.0
 
         rx = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         rx.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -676,70 +675,6 @@ class StandaloneUdpRuntime:
         with self._io_lock:
             self._poll_rx_locked()
 
-    def _maybe_launch_lan_discovery(self, now: float) -> None:
-        if self.enable_sim or self.enable_serial or self._serial_conn is not None:
-            return
-        if self.state.connected and (now - self.state.last_rx_monotonic) < 3.0:
-            return
-        if self._discovery_inflight or (now - self._last_discovery_try) < 4.0:
-            return
-        self._discovery_inflight = True
-        self._last_discovery_try = now
-
-        def _worker() -> None:
-            try:
-                import concurrent.futures
-                import urllib.request
-                local_ip = "192.168.0.100"
-                try:
-                    ps = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-                    ps.connect(("8.8.8.8", 80))
-                    local_ip = ps.getsockname()[0]
-                    ps.close()
-                except OSError:
-                    pass
-                parts = local_ip.split(".")
-                if len(parts) != 4:
-                    return
-                prefix = ".".join(parts[:3])
-                self_last = int(parts[3])
-
-                def _probe_http(host_ip: str) -> str | None:
-                    try:
-                        with urllib.request.urlopen(f"http://{host_ip}/status", timeout=0.35) as resp:
-                            body = resp.read(512).decode("utf-8", "ignore")
-                            if "rover2wd" in body or "espnow_ready" in body:
-                                return host_ip
-                    except Exception:
-                        return None
-                    return None
-
-                cands = [f"{prefix}.{i}" for i in range(2, 255) if i != self_last]
-                found_ip: str | None = None
-                with concurrent.futures.ThreadPoolExecutor(max_workers=32) as ex:
-                    for res in ex.map(_probe_http, cands):
-                        if res:
-                            found_ip = res
-                            break
-
-                if found_ip:
-                    self.rover_ip = found_ip
-                    self._live_rover_ip = found_ip
-                    self._resolved_target_ip = found_ip
-                    with self.state.lock:
-                        self.state.rover_ip = found_ip
-                    # Symmetric pinhole punch from our listening 14551 socket toward found_ip:14550
-                    if self._rx_sock is not None:
-                        try:
-                            hello = PcToRoverCmd(seq=0, mode=self._desired_mode, cmd_flags=0).pack()
-                            self._rx_sock.sendto(hello, (found_ip, self.cmd_port))
-                        except OSError:
-                            pass
-            finally:
-                self._discovery_inflight = False
-
-        threading.Thread(target=_worker, name="rover2wd_lan_probe", daemon=True).start()
-
     def _poll_rx_locked(self) -> None:
         now = time.monotonic()
         if (
@@ -766,8 +701,6 @@ class StandaloneUdpRuntime:
             and (now - self._last_handshake_ts) >= 1.5
         ):
             self._open_serial_port()
-
-        self._maybe_launch_lan_discovery(now)
 
         latest_pkt: RoverToPcTelemetry | None = None
         latest_aux: tuple[int, int, int, int, int] | None = None
@@ -1095,13 +1028,13 @@ class StandaloneUdpRuntime:
                         nxt = self.frontier_explorer.pick_next_frontier(self.mapper, px, py)
                         if nxt is not None:
                             fx, fy, _rem = nxt
-                            self.goal_ctrl.start(fx, fy, goal_yaw_rad=None, is_return_home=False)
+                            self.goal_ctrl.start(fx, fy, math.atan2(fy - py, fx - px))
                             with self.state.lock:
                                 self.state.nav_goal = {"x": round(fx, 3), "y": round(fy, 3), "source": "frontier"}
                         else:
                             self._auto_map_complete = True
                             if math.hypot(px, py) > 0.15:
-                                self.goal_ctrl.start(0.0, 0.0, goal_yaw_rad=0.0, is_return_home=True)
+                                self.goal_ctrl.start(0.0, 0.0, 0.0)
                                 with self.state.lock:
                                     self.state.nav_goal = {"x": 0.0, "y": 0.0, "source": "map_complete"}
                         should_send = True
@@ -1399,6 +1332,7 @@ class StandaloneUdpRuntime:
                     self.state.rover_ip = self.rover_ip
                     self.state.serial_port = None
                     self.state.connected = False
+                    self.state.seq = 0
                     self.state.last_rx_monotonic = 0.0
                     self.state.pose_x = 0.0
                     self.state.pose_y = 0.0
@@ -1769,12 +1703,19 @@ def create_dashboard_app(
     async def standalone_io_loop() -> None:
         assert isinstance(backend, StandaloneUdpRuntime)
         last_tx = 0.0
+        last_err_ts = 0.0
         while True:
-            backend.poll_rx()
-            now = time.monotonic()
-            if (now - last_tx) >= 0.05:
-                last_tx = now
-                backend.transmit_tick()
+            try:
+                backend.poll_rx()
+                now = time.monotonic()
+                if (now - last_tx) >= 0.05:
+                    last_tx = now
+                    backend.transmit_tick()
+            except Exception as exc:
+                now = time.monotonic()
+                if (now - last_err_ts) >= 2.0:
+                    last_err_ts = now
+                    print(f"[standalone_io_loop] error: {exc}", file=sys.stderr, flush=True)
             await asyncio.sleep(0.015)
 
     def build_s3_map_blob() -> bytes:
@@ -1977,10 +1918,57 @@ def create_dashboard_app(
             except Exception:
                 await asyncio.sleep(2.0)
 
-    def _scan_lan_for_rover_http() -> tuple[str, int] | None:
-        from concurrent.futures import ThreadPoolExecutor
+    def _fast_port80_hosts(ips: list[str], timeout_s: float = 0.14) -> list[str]:
+        open_hosts: list[str] = []
+        batch_size = 40
+        for i in range(0, len(ips), batch_size):
+            batch = ips[i : i + batch_size]
+            pending: dict[socket.socket, str] = {}
+            try:
+                for ip in batch:
+                    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                    s.setblocking(False)
+                    try:
+                        err = s.connect_ex((ip, 80))
+                    except OSError:
+                        s.close()
+                        continue
+                    if err == 0:
+                        open_hosts.append(ip)
+                        s.close()
+                    elif err in (10035, 10036, 115, 36):  # WSAEWOULDBLOCK/EINPROGRESS
+                        pending[s] = ip
+                    else:
+                        s.close()
+                deadline = time.monotonic() + timeout_s
+                while pending:
+                    rem = deadline - time.monotonic()
+                    if rem <= 0:
+                        break
+                    wfds = list(pending.keys())
+                    _, writable, excepts = select.select([], wfds, wfds, rem)
+                    if not writable and not excepts:
+                        break
+                    for s in writable:
+                        ip = pending.pop(s, None)
+                        if ip is not None and s.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR) == 0:
+                            open_hosts.append(ip)
+                        s.close()
+                    for s in excepts:
+                        if s in pending:
+                            pending.pop(s, None)
+                            s.close()
+            finally:
+                for s in pending:
+                    try:
+                        s.close()
+                    except OSError:
+                        pass
+        return open_hosts
 
+    def _scan_lan_for_rover_http() -> tuple[str, int] | None:
         prefixes: list[str] = []
+        local_ip = ""
         try:
             probe_s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
             try:
@@ -2005,37 +1993,30 @@ def create_dashboard_app(
             except OSError:
                 pass
 
-        def _probe(ip: str) -> tuple[str, int] | None:
-            try:
-                with urllib.request.urlopen(f"http://{ip}/status", timeout=0.35) as resp:
-                    if resp.status != 200:
-                        return None
-                    data = json.loads(resp.read(1024).decode("utf-8", errors="ignore"))
-                    if data.get("ok") and data.get("hostname") == "rover2wd":
-                        return (ip, int(data.get("mode", MODE_MANUAL)))
-            except Exception:
-                return None
-            return None
-
-        for pref in prefixes[:2]:
-            ips = [f"{pref}.{i}" for i in range(2, 255)]
-            with ThreadPoolExecutor(max_workers=48) as pool:
-                for res in pool.map(_probe, ips):
-                    if res is not None:
-                        return res
+        for pref in prefixes[:1]:
+            ips = [f"{pref}.{i}" for i in range(2, 255) if f"{pref}.{i}" != local_ip]
+            for ip in _fast_port80_hosts(ips):
+                try:
+                    with urllib.request.urlopen(f"http://{ip}/status", timeout=0.35) as resp:
+                        if resp.status != 200:
+                            continue
+                        data = json.loads(resp.read(1024).decode("utf-8", errors="ignore"))
+                        if data.get("ok") and data.get("hostname") == "rover2wd":
+                            return (ip, int(data.get("mode", MODE_MANUAL)))
+                except Exception:
+                    continue
         return None
 
     async def rover_lan_discovery_loop() -> None:
         if not isinstance(backend, StandaloneUdpRuntime) or sim_flag:
             return
         while True:
-            await asyncio.sleep(1.5)
+            await asyncio.sleep(4.0)
             if backend.enable_sim or backend.enable_serial:
-                await asyncio.sleep(3.5)
                 continue
             snap = shared_state.snapshot_telemetry()
             if snap.get("connected"):
-                await asyncio.sleep(4.0)
+                await asyncio.sleep(2.0)
                 continue
             found = await asyncio.to_thread(_scan_lan_for_rover_http)
             if found is not None:
@@ -2047,11 +2028,16 @@ def create_dashboard_app(
                         backend._resolved_target_ip = found_ip
                         with shared_state.lock:
                             shared_state.rover_ip = found_ip
+                        if backend._rx_sock is not None:
+                            try:
+                                hello = PcToRoverCmd(seq=0, mode=rover_mode, cmd_flags=0).pack()
+                                backend._rx_sock.sendto(hello, (found_ip, backend.cmd_port))
+                            except OSError:
+                                pass
                 with backend._cmd_lock:
                     backend._desired_mode = rover_mode
                     backend._last_handshake_ts = 0.0
                 backend.transmit_tick()
-            await asyncio.sleep(5.0)
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
@@ -2086,6 +2072,14 @@ def create_dashboard_app(
         allow_methods=["*"],
         allow_headers=["*"],
     )
+
+    @app.middleware("http")
+    async def no_cache_ui_assets(request: Request, call_next):
+        resp = await call_next(request)
+        p = request.url.path
+        if p == "/" or p.endswith((".html", ".js", ".css")):
+            resp.headers["Cache-Control"] = "no-store"
+        return resp
     app.state.shared_state = shared_state
     app.state.backend = backend
     app.state.discovery = discovery

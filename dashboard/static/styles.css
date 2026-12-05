@@ -1183,6 +1183,7 @@ body[data-fleet-view="2wd"] .workspace:not(.drawer-collapsed) {
 .map-panel {
   grid-area: stage;
   container: stage / inline-size;
+  min-inline-size: 0;
 }
 
 .mid-column {
@@ -1191,10 +1192,12 @@ body[data-fleet-view="2wd"] .workspace:not(.drawer-collapsed) {
   display: flex;
   flex-direction: column;
   gap: 0.75rem;
+  min-inline-size: 0;
 }
 
 .drawer-panel {
   grid-area: drawer;
+  min-inline-size: 0;
 }
 
 .drawer-scroll {
@@ -1206,14 +1209,19 @@ body[data-fleet-view="2wd"] .workspace:not(.drawer-collapsed) {
 
 .visual-dual-grid {
   display: grid;
-  grid-template-columns: 1fr;
+  grid-template-columns: minmax(0, 1fr);
   gap: 0.75rem;
   padding: 0.65rem;
+  min-inline-size: 0;
+}
+
+.visual-dual-grid > * {
+  min-inline-size: 0;
 }
 
 @container stage (inline-size > 680px) {
   .visual-dual-grid {
-    grid-template-columns: 1.08fr 1fr;
+    grid-template-columns: minmax(0, 1.08fr) minmax(0, 1fr);
     align-items: stretch;
   }
 }
@@ -1222,7 +1230,6 @@ body[data-fleet-view="2wd"] .workspace:not(.drawer-collapsed) {
 .twin-cam-bar {
   display: flex;
   flex-wrap: wrap;
-  flex-wrap: balance;
   gap: 0.35rem;
 }
 
@@ -1289,6 +1296,12 @@ body[data-fleet-view="2wd"] .canvas-shell {
 #mapCanvas,
 #twin2wdCanvas canvas {
   display: block;
+  inline-size: 100%;
+  max-inline-size: 100%;
+}
+
+#twin2wdCanvas canvas {
+  block-size: 100%;
 }
 
 .tof-grid {
@@ -1300,7 +1313,7 @@ body[data-fleet-view="2wd"] .canvas-shell {
 @media (max-width: 1179px) {
   body[data-fleet-view="2wd"] .workspace,
   body[data-fleet-view="2wd"] .workspace:not(.drawer-collapsed) {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
     grid-template-areas:
       "stage"
       "controls"
@@ -1333,6 +1346,8 @@ body[data-fleet-view="2wd"] .canvas-shell {
   display: flex;
   flex-direction: column;
   gap: 8px;
+  min-inline-size: 0;
+  max-inline-size: 100%;
 }
 
 #twin2wdCanvas {

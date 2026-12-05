@@ -11,7 +11,7 @@
 
   const renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: "high-performance" });
   renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
-  renderer.setSize(container.clientWidth || 640, container.clientHeight || 380);
+  renderer.setSize(container.clientWidth || 640, container.clientHeight || 380, false);
   if (THREE.sRGBEncoding) renderer.outputEncoding = THREE.sRGBEncoding;
   container.appendChild(renderer.domElement);
 
@@ -448,7 +448,7 @@
     if (w > 10 && h > 10) {
       camera.aspect = w / h;
       camera.updateProjectionMatrix();
-      renderer.setSize(w, h);
+      renderer.setSize(w, h, false);
     }
   };
   window.addEventListener("resize", window.resizeRover2wd3d);
