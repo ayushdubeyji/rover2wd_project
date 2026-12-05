@@ -160,7 +160,7 @@
 
   function tofColorCss(mm) {
     if (mm >= 3950) {
-      return "#e2e8f0";
+      return "#1e293b";
     }
     if (mm < 250) {
       return "#dc2626";
@@ -230,10 +230,17 @@
   }
 
   function renderTelemetryHud(t) {
-    els.connBadge.textContent = t.connected ? "LINK LIVE" : "WAITING ROVER";
+    els.connBadge.textContent = t.connected ? "ROVER LINKED" : "ROVER WAITING";
     els.connBadge.className = t.connected ? "pill pill-ok" : "pill pill-warn";
+    els.connBadge.title = t.connected
+      ? `Receiving live telemetry (${t.rover_ip || t.serial_port || "USB"})`
+      : "Rover keeps Wi-Fi OFF while S3 ESP-NOW is connected. Turn S3 off for Wi-Fi UDP or plug 2WD USB.";
     const rtLabel = t.runtime_mode === "serial_live" && t.serial_port ? `SERIAL (${t.serial_port})` : t.runtime_mode.toUpperCase();
     els.runtimeBadge.textContent = `MODE: ${rtLabel}`;
+    const rtCompact = document.getElementById("runtimeBadgeCompact");
+    if (rtCompact) {
+      rtCompact.textContent = t.runtime_mode === "serial_live" ? (t.serial_port || "COM") : (t.runtime_mode === "sim" || t.runtime_mode === "standalone_sim" ? "SIM" : "UDP");
+    }
     if (Date.now() > state.runtimeDirtyUntil && document.activeElement !== els.liveHostInput && document.activeElement !== els.serialPortSelect) {
       const isSim = t.runtime_mode === "sim" || t.runtime_mode === "standalone_sim";
       const isSerial = t.runtime_mode === "serial_live";
@@ -890,6 +897,10 @@
       const collapsed = els.workspaceGrid.classList.toggle("drawer-collapsed");
       els.drawerToggleBtn.setAttribute("aria-expanded", String(!collapsed));
       els.drawerToggleBtn.blur();
+      requestAnimationFrame(() => {
+        window.dispatchEvent(new Event("resize"));
+        if (typeof window.resizeRover2wd3d === "function") window.resizeRover2wd3d();
+      });
     });
 
     els.mapSourceSelect.addEventListener("change", () => {
@@ -898,6 +909,8 @@
     });
 
     function submitRuntimeSwitch() {
+      const det = document.querySelector(".runtime-details");
+      if (det) det.removeAttribute("open");
       state.runtimeDirtyUntil = Date.now() + 1200;
       const modeVal = els.runtimeModeSelect.value;
       const isSim = modeVal === "sim";

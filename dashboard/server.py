@@ -547,10 +547,8 @@ class StandaloneUdpRuntime:
 
     def open(self) -> None:
         self._open_monotonic = time.monotonic()
-        if self.enable_serial:
-            self._open_serial_port()
-            self._refresh_fallback_grid_state()
-            return
+        self._discovery_inflight = False
+        self._last_discovery_try = 0.0
 
         rx = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         rx.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -568,6 +566,9 @@ class StandaloneUdpRuntime:
         self._tx_sock = tx
         self._resolved_target_ip = None
         self._last_resolve_try = 0.0
+
+        if self.enable_serial:
+            self._open_serial_port()
 
         if self.enable_sim:
             self.sim = MockRoverSim(
@@ -675,6 +676,70 @@ class StandaloneUdpRuntime:
         with self._io_lock:
             self._poll_rx_locked()
 
+    def _maybe_launch_lan_discovery(self, now: float) -> None:
+        if self.enable_sim or self.enable_serial or self._serial_conn is not None:
+            return
+        if self.state.connected and (now - self.state.last_rx_monotonic) < 3.0:
+            return
+        if self._discovery_inflight or (now - self._last_discovery_try) < 4.0:
+            return
+        self._discovery_inflight = True
+        self._last_discovery_try = now
+
+        def _worker() -> None:
+            try:
+                import concurrent.futures
+                import urllib.request
+                local_ip = "192.168.0.100"
+                try:
+                    ps = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                    ps.connect(("8.8.8.8", 80))
+                    local_ip = ps.getsockname()[0]
+                    ps.close()
+                except OSError:
+                    pass
+                parts = local_ip.split(".")
+                if len(parts) != 4:
+                    return
+                prefix = ".".join(parts[:3])
+                self_last = int(parts[3])
+
+                def _probe_http(host_ip: str) -> str | None:
+                    try:
+                        with urllib.request.urlopen(f"http://{host_ip}/status", timeout=0.35) as resp:
+                            body = resp.read(512).decode("utf-8", "ignore")
+                            if "rover2wd" in body or "espnow_ready" in body:
+                                return host_ip
+                    except Exception:
+                        return None
+                    return None
+
+                cands = [f"{prefix}.{i}" for i in range(2, 255) if i != self_last]
+                found_ip: str | None = None
+                with concurrent.futures.ThreadPoolExecutor(max_workers=32) as ex:
+                    for res in ex.map(_probe_http, cands):
+                        if res:
+                            found_ip = res
+                            break
+
+                if found_ip:
+                    self.rover_ip = found_ip
+                    self._live_rover_ip = found_ip
+                    self._resolved_target_ip = found_ip
+                    with self.state.lock:
+                        self.state.rover_ip = found_ip
+                    # Symmetric pinhole punch from our listening 14551 socket toward found_ip:14550
+                    if self._rx_sock is not None:
+                        try:
+                            hello = PcToRoverCmd(seq=0, mode=self._desired_mode, cmd_flags=0).pack()
+                            self._rx_sock.sendto(hello, (found_ip, self.cmd_port))
+                        except OSError:
+                            pass
+            finally:
+                self._discovery_inflight = False
+
+        threading.Thread(target=_worker, name="rover2wd_lan_probe", daemon=True).start()
+
     def _poll_rx_locked(self) -> None:
         now = time.monotonic()
         if (
@@ -688,6 +753,11 @@ class StandaloneUdpRuntime:
             if find_preferred_rover_serial_port():
                 self.enable_serial = True
                 self._open_serial_port()
+            elif self.enable_serial:
+                self.enable_serial = False
+                with self.state.lock:
+                    self.state.serial_port = None
+                    self.state.runtime_mode = "udp_live"
 
         if (
             self.enable_serial
@@ -696,6 +766,8 @@ class StandaloneUdpRuntime:
             and (now - self._last_handshake_ts) >= 1.5
         ):
             self._open_serial_port()
+
+        self._maybe_launch_lan_discovery(now)
 
         latest_pkt: RoverToPcTelemetry | None = None
         latest_aux: tuple[int, int, int, int, int] | None = None

@@ -535,9 +535,9 @@ input:not([type="range"]):user-invalid {
 }
 
 .tof-cell.tof-inf {
-  color: #475569;
+  color: #64748b;
   font-weight: 600;
-  border-color: #cbd5e1;
+  border-color: #334155;
 }
 
 .drive-panel {
@@ -1166,14 +1166,109 @@ body[data-fleet-view="2wd"] #panel-2wd {
 }
 
 body[data-fleet-view="2wd"] .workspace {
-  grid-template-columns: minmax(0, 1.85fr) minmax(275px, 0.9fr) clamp(260px, 21vw, 315px);
+  display: grid;
+  grid-template-columns: minmax(0, 1.9fr) minmax(320px, 0.92fr);
+  grid-template-areas: "stage controls";
   align-items: start;
+  gap: 0.75rem;
+  padding-block: 0.65rem max(1rem, env(safe-area-inset-bottom, 0px));
+  padding-inline: max(0.75rem, env(safe-area-inset-left, 0px)) max(0.75rem, env(safe-area-inset-right, 0px));
 }
 
-body[data-fleet-view="2wd"] .mid-column {
+body[data-fleet-view="2wd"] .workspace:not(.drawer-collapsed) {
+  grid-template-columns: minmax(0, 1.65fr) minmax(300px, 0.85fr) clamp(285px, 22vw, 345px);
+  grid-template-areas: "stage controls drawer";
+}
+
+.map-panel {
+  grid-area: stage;
+  container: stage / inline-size;
+}
+
+.mid-column {
+  grid-area: controls;
+  container: cockpit / inline-size;
   display: flex;
   flex-direction: column;
-  gap: 0.65rem;
+  gap: 0.75rem;
+}
+
+.drawer-panel {
+  grid-area: drawer;
+}
+
+.drawer-scroll {
+  overflow-y: auto;
+  max-block-size: calc(100dvb - 150px);
+  scrollbar-gutter: stable;
+  overscroll-behavior: contain;
+}
+
+.visual-dual-grid {
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: 0.75rem;
+  padding: 0.65rem;
+}
+
+@container stage (inline-size > 680px) {
+  .visual-dual-grid {
+    grid-template-columns: 1.08fr 1fr;
+    align-items: stretch;
+  }
+}
+
+.mode-bar,
+.twin-cam-bar {
+  display: flex;
+  flex-wrap: wrap;
+  flex-wrap: balance;
+  gap: 0.35rem;
+}
+
+.preset-btn:hover:not(:disabled) {
+  background: #334155 !important;
+  color: #f8fafc !important;
+}
+
+.runtime-details {
+  position: relative;
+}
+
+.runtime-details > summary {
+  list-style: none;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 0.3rem;
+}
+
+.runtime-details > summary::-webkit-details-marker {
+  display: none;
+}
+
+.runtime-popover {
+  position: absolute;
+  inset-block-start: calc(100% + 6px);
+  inset-inline-end: 0;
+  z-index: 80;
+  min-inline-size: min(310px, 90dvw);
+  padding: 0.65rem;
+  border-radius: 10px;
+  border: 1px solid var(--border-strong);
+  background: #0f172a;
+  box-shadow: 0 12px 28px rgba(0, 0, 0, 0.6);
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.45rem;
+}
+
+.drive-speed-bar {
+  margin: 0.55rem 0.75rem 0.25rem;
+  padding: 0.5rem 0.65rem;
+  background: rgba(15, 23, 42, 0.85);
+  border: 1px solid var(--border-strong);
+  border-radius: 8px;
 }
 
 body[data-fleet-view="2wd"] .drive-panel {
@@ -1181,19 +1276,46 @@ body[data-fleet-view="2wd"] .drive-panel {
 }
 
 body[data-fleet-view="2wd"] #twin2wdCanvas {
-  height: 440px;
+  block-size: clamp(320px, 56dvb, 560px);
+  height: auto;
 }
 
 body[data-fleet-view="2wd"] .canvas-shell {
-  height: 440px !important;
+  block-size: clamp(320px, 56dvb, 560px) !important;
+  height: auto !important;
+  min-block-size: 300px !important;
 }
 
-.drive-speed-bar {
-  margin: 0 0.8rem 0.75rem;
-  padding: 0.55rem 0.7rem;
-  background: rgba(15, 23, 42, 0.75);
-  border: 1px solid var(--border-strong);
-  border-radius: 8px;
+#mapCanvas,
+#twin2wdCanvas canvas {
+  display: block;
+}
+
+.tof-grid {
+  padding: 0.2rem 0.65rem 0.55rem;
+  max-block-size: min(230px, 30dvb);
+  max-inline-size: min(230px, 100%);
+}
+
+@media (max-width: 1179px) {
+  body[data-fleet-view="2wd"] .workspace,
+  body[data-fleet-view="2wd"] .workspace:not(.drawer-collapsed) {
+    grid-template-columns: 1fr;
+    grid-template-areas:
+      "stage"
+      "controls"
+      "drawer";
+  }
+
+  .drawer-scroll {
+    max-block-size: none;
+  }
+}
+
+@container cockpit (inline-size < 360px) {
+  .drive-controls-row {
+    justify-content: center;
+  }
 }
 
 .fleet-hidden {
@@ -1204,19 +1326,7 @@ body[data-fleet-view="2wd"] .canvas-shell {
   border: 1px solid #1e293b;
   border-radius: 12px;
   background: #0b1120;
-  overflow: hidden;
-}
-
-.visual-dual-grid {
-  display: grid;
-  grid-template-columns: 1fr 1fr;
-  gap: 12px;
-}
-
-@media (max-width: 1080px) {
-  .visual-dual-grid {
-    grid-template-columns: 1fr;
-  }
+  overflow: visible;
 }
 
 .twin-2wd-box {

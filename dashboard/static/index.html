@@ -71,20 +71,23 @@
         </nav>
 
         <div class="safety-group">
-          <div class="runtime-switch" aria-label="Runtime Source Switcher">
-            <select id="runtimeModeSelect" aria-label="Runtime Mode">
-              <option value="sim">SIMULATOR</option>
-              <option value="live">LIVE UDP</option>
-              <option value="serial">COM SERIAL</option>
-            </select>
-            <input type="text" id="liveHostInput" value="rover2wd.local" placeholder="rover2wd.local" aria-label="Rover Host or IP">
-            <select id="serialPortSelect" class="hidden" aria-label="Serial COM Port">
-              <option value="auto">AUTO (COM)</option>
-            </select>
-            <button type="button" id="applyRuntimeBtn" class="ghost-btn">Switch</button>
-          </div>
+          <details class="runtime-details">
+            <summary class="ghost-btn">Link: <span id="runtimeBadgeCompact">UDP</span> ▾</summary>
+            <div class="runtime-switch runtime-popover" aria-label="Runtime Source Switcher">
+              <select id="runtimeModeSelect" aria-label="Runtime Mode">
+                <option value="sim">SIMULATOR</option>
+                <option value="live">LIVE UDP</option>
+                <option value="serial">COM SERIAL</option>
+              </select>
+              <input type="text" id="liveHostInput" value="rover2wd.local" placeholder="rover2wd.local" aria-label="Rover Host or IP">
+              <select id="serialPortSelect" class="hidden" aria-label="Serial COM Port">
+                <option value="auto">AUTO (COM)</option>
+              </select>
+              <button type="button" id="applyRuntimeBtn" class="ghost-btn">Switch</button>
+            </div>
+          </details>
           <button type="button" id="toggleMecanumBtn" class="ghost-btn" title="Show/Hide Mecanum Fleet View">+ Mecanum</button>
-          <button type="button" id="drawerToggleBtn" class="secondary-btn" aria-expanded="true" aria-controls="tuningDrawer">
+          <button type="button" id="drawerToggleBtn" class="secondary-btn" aria-expanded="false" aria-controls="tuningDrawer">
             Tuning &amp; OTA
           </button>
           <button type="button" id="estopBtn" class="estop-btn" title="Shortcut: Spacebar">
@@ -93,7 +96,7 @@
         </div>
       </header>
 
-      <main class="workspace" id="workspaceGrid">
+      <main class="workspace drawer-collapsed" id="workspaceGrid">
         <section class="panel map-panel" aria-label="Live 3D Digital Twin and 2D Occupancy Map">
           <div class="visual-dual-grid">
             <div class="twin-2wd-box">
@@ -148,6 +151,50 @@
         </section>
 
         <section class="mid-column">
+          <section class="panel drive-panel" aria-label="Manual and Semi-Auto Drive Controls">
+            <div class="panel-header">
+              <h2>Drive &amp; Speed Control</h2>
+              <span id="cmdVelReadout" class="mono-readout">V: 0.00 m/s | W: 0.00 rad/s</span>
+            </div>
+
+            <div class="drive-speed-bar">
+              <div class="slider-top">
+                <label for="driveSpeedSlider">Speed / Max Power</label>
+                <output id="driveSpeedOut" for="driveSpeedSlider">85%</output>
+              </div>
+              <input type="range" id="driveSpeedSlider" min="15" max="95" step="1" value="85">
+              <div class="preset-row">
+                <button type="button" class="preset-btn" data-speed-pct="40">40% Slow</button>
+                <button type="button" class="preset-btn" data-speed-pct="65">65% Cruise</button>
+                <button type="button" class="preset-btn" data-speed-pct="85">85% Fast</button>
+                <button type="button" class="preset-btn preset-warn" data-speed-pct="95">95% Max</button>
+              </div>
+            </div>
+
+            <div class="drive-controls-row">
+              <div id="joystickPad" class="joystick-pad" aria-label="Virtual Joystick">
+                <div class="joystick-crosshair-h"></div>
+                <div class="joystick-crosshair-v"></div>
+                <div id="joystickKnob" class="joystick-knob"></div>
+              </div>
+
+              <div class="key-cluster-wrap">
+                <div class="key-grid" aria-hidden="true">
+                  <span></span>
+                  <kbd id="keyW">W / ↑</kbd>
+                  <span></span>
+                  <kbd id="keyA">A / ←</kbd>
+                  <kbd id="keyS">S / ↓</kbd>
+                  <kbd id="keyD">D / →</kbd>
+                </div>
+                <p class="drive-hint">
+                  Hold WASD / Arrows or drag joystick. Spacebar latches E-STOP.
+                </p>
+                <button type="button" id="clearEstopBtn" class="secondary-btn hidden">Clear E-STOP Latch</button>
+              </div>
+            </div>
+          </section>
+
           <section class="panel tof-panel" aria-label="VL53L5CX Depth Heatmap">
             <div class="panel-header">
               <h2>VL53L5CX ToF Depth Matrix</h2>
@@ -178,50 +225,6 @@
             </div>
 
             <div id="tofHeatmapGrid" class="tof-grid grid-8" role="grid" aria-label="ToF millimeter readings"></div>
-          </section>
-
-          <section class="panel drive-panel" aria-label="Manual and Semi-Auto Drive Controls">
-            <div class="panel-header">
-              <h2>Drive Command Pad</h2>
-              <span id="cmdVelReadout" class="mono-readout">V: 0.00 m/s | W: 0.00 rad/s</span>
-            </div>
-
-            <div class="drive-controls-row">
-              <div id="joystickPad" class="joystick-pad" aria-label="Virtual Joystick">
-                <div class="joystick-crosshair-h"></div>
-                <div class="joystick-crosshair-v"></div>
-                <div id="joystickKnob" class="joystick-knob"></div>
-              </div>
-
-              <div class="key-cluster-wrap">
-                <div class="key-grid" aria-hidden="true">
-                  <span></span>
-                  <kbd id="keyW">W / ↑</kbd>
-                  <span></span>
-                  <kbd id="keyA">A / ←</kbd>
-                  <kbd id="keyS">S / ↓</kbd>
-                  <kbd id="keyD">D / →</kbd>
-                </div>
-                <p class="drive-hint">
-                  Hold WASD / Arrows or drag joystick. Spacebar latches E-STOP immediately.
-                </p>
-                <button type="button" id="clearEstopBtn" class="secondary-btn hidden">Clear E-STOP Latch</button>
-              </div>
-            </div>
-
-            <div class="drive-speed-bar">
-              <div class="slider-top">
-                <label for="driveSpeedSlider">Speed / Max Power</label>
-                <output id="driveSpeedOut" for="driveSpeedSlider">85%</output>
-              </div>
-              <input type="range" id="driveSpeedSlider" min="15" max="95" step="1" value="85">
-              <div class="preset-row">
-                <button type="button" class="preset-btn" data-speed-pct="40">40% Slow</button>
-                <button type="button" class="preset-btn" data-speed-pct="65">65% Cruise</button>
-                <button type="button" class="preset-btn" data-speed-pct="85">85% Fast</button>
-                <button type="button" class="preset-btn preset-warn" data-speed-pct="95">95% Max</button>
-              </div>
-            </div>
           </section>
         </section>
 
