@@ -718,6 +718,172 @@ class TestDashboardEndToEnd(unittest.TestCase):
             self.assertLess(abs(my - 0.22), 0.025)
             self.assertLess(abs(mx), 0.06)
 
+    def test_11_five_point_slam_and_planar_tof_verification(self) -> None:
+        sys.path.insert(0, str(DASHBOARD_DIR))
+        import numpy as np
+        import server
+        from rover2wd_bridge.fallback_mapper import (
+            CorrelativeScanMatcher2D,
+            FallbackOccupancyMapper,
+            KeyframeSubmapSLAM,
+            PoseEkfSE2,
+            wrap_angle_pi,
+        )
+        from rover2wd_bridge.protocol_codec import (
+            AUX_SENS_US_FRONT,
+            ROVER2WD_TOF_CELLS_8X8,
+            RoverToAuxSensors,
+            RoverToPcTelemetry,
+        )
+        from rover2wd_bridge.tof_3d_scanner import RAY_LUT_8X8, Tof3DScanner
+        from rover2wd_bridge.tof_processing import TofFrustumProjector, _att_rot, _rot_vec
+
+        # 1) Planar optical-axis projection (1.00m flat wall zero corner bowing) + -13.3 deg floor rejection + 60ms delay lookup
+        proj = TofFrustumProjector(mount_x_m=0.0, mount_yaw_deg=0.0, mount_z_m=0.155)
+        flat_mm = [1000] * 64
+        res_flat = proj.project(flat_mm, tof_resolution=ROVER2WD_TOF_CELLS_8X8, roll_deg=0.0, pitch_deg=0.0)
+        self.assertEqual(len(res_flat.scan_ranges), 8)
+        for col in range(8):
+            ang = res_flat.angle_min + col * res_flat.angle_increment
+            hx = res_flat.scan_ranges[col] * math.cos(ang)
+            self.assertAlmostEqual(hx, 1.00, delta=0.03)
+
+        # At -13.3 deg chassis tilt (180 deg mount), bottom-row floor hits land at z_w ~ 0.00 +/- 0.03 m and are rejected
+        proj_rev = TofFrustumProjector(mount_yaw_deg=180.0, mount_z_m=0.155)
+        r_body = _att_rot(0.0, math.radians(-13.3), 0.0)
+        r_mount = _att_rot(0.0, 0.0, math.pi)
+        _, _, mz_w = _rot_vec(r_body, -0.050, 0.0, 0.155)
+        floor_cell_mm = []
+        for idx, (ux, uy, uz) in enumerate(proj_rev._rays_8):
+            row_i = idx // 8
+            rx_m, ry_m, rz_m = _rot_vec(r_mount, ux, uy, uz)
+            _, _, wz_u = _rot_vec(r_body, rx_m, ry_m, rz_m)
+            if row_i >= 5 and wz_u < -0.05:
+                d_m = -mz_w / wz_u
+                floor_cell_mm.append(max(40, min(3900, int(round(d_m * 1000.0)))))
+            else:
+                floor_cell_mm.append(4000)
+        res_tilt = proj_rev.project(floor_cell_mm, tof_resolution=ROVER2WD_TOF_CELLS_8X8, pitch_deg=-13.3)
+        self.assertGreater(res_tilt.rejected_floor_count, 0)
+        self.assertTrue(all(math.isinf(rng) or rng >= 1.80 for rng in res_tilt.scan_ranges))
+
+        rt_delay = server.StandaloneUdpRuntime(server.SharedDashboardState("udp_live", "127.0.0.1"), rover_ip="127.0.0.1", enable_sim=False)
+        for step_i in range(11):
+            t_s = step_i * 0.02
+            rt_delay._pose_history.append((t_s, t_s, 0.0, 0.5 * step_i * 0.1))
+        _, _, delayed_yaw = rt_delay._lookup_delayed_pose(0.20 - 0.060, 0.20, 0.0, 0.50)
+        self.assertAlmostEqual(delayed_yaw, 0.35, delta=0.01)
+
+        # 2) Decoupled odometry: 360 deg turn + 1m x 1m square with frozen/drifted raw odom keeps yaw error < 3 deg
+        ekf = PoseEkfSE2()
+        ekf.step(0.05, 0.0, 0.0, 0.0, imu_yaw_rad=0.0, odom_x_m=0.0, odom_y_m=0.0, odom_yaw_rad=0.0)
+        imu_yaw = 0.0
+        for step_i in range(72):
+            imu_yaw = wrap_angle_pi((step_i + 1) * (2.0 * math.pi / 72.0))
+            ekf.step(0.05, 0.0, 1.745, 1.745, imu_yaw_rad=imu_yaw, odom_x_m=0.0, odom_y_m=0.0, odom_yaw_rad=0.0)
+        for side in range(4):
+            side_yaw = wrap_angle_pi(side * (math.pi / 2.0))
+            for _ in range(20):
+                ekf.step(0.05, 1.0, 0.0, 0.0, imu_yaw_rad=side_yaw, odom_x_m=99.0, odom_y_m=-50.0, odom_yaw_rad=0.0)
+        yaw_err_rad = abs(wrap_angle_pi(ekf.yaw - (3.0 * math.pi / 2.0)))
+        self.assertLess(yaw_err_rad, math.radians(3.0))
+
+        # 3) Parked stationary zero-write test (60s / 1200 frames) + <0.45m ultrasonic isolation
+        rt_park = server.StandaloneUdpRuntime(server.SharedDashboardState("udp_live", "127.0.0.1"), rover_ip="127.0.0.1", enable_sim=False)
+        rt_park._auto_serial = False
+        rt_park._http_link_ip = "127.0.0.1"
+        rt_park._http_rx_queue.append(RoverToAuxSensors(seq=1, rear_mm=650, side_left_mm=680, side_right_mm=720, sensor_mask=AUX_SENS_US_FRONT))
+        rt_park._http_rx_queue.append(RoverToPcTelemetry(seq=1, timestamp_ms=100, tof_resolution=ROVER2WD_TOF_CELLS_8X8, tof_mm=[1100] * 64))
+        rt_park._poll_rx_locked()
+        snap_lo = rt_park.mapper._log_odds.copy()
+        for idx in range(2, 1202):
+            rt_park._http_rx_queue.append(RoverToAuxSensors(seq=idx, rear_mm=700, side_left_mm=620, side_right_mm=710, sensor_mask=AUX_SENS_US_FRONT))
+            rt_park._http_rx_queue.append(RoverToPcTelemetry(seq=idx, timestamp_ms=idx * 50, tof_resolution=ROVER2WD_TOF_CELLS_8X8, tof_mm=[950] * 64, linear_vel_mps=0.0, angular_vel_radps=0.0))
+            rt_park._poll_rx_locked()
+        self.assertEqual(float(np.max(np.abs(rt_park.mapper._log_odds - snap_lo))), 0.0)
+
+        m_iso = FallbackOccupancyMapper()
+        m_iso.integrate_ultrasonic_pair(0.0, 0.0, 0.0, 650, 4000, AUX_SENS_US_FRONT, 0)
+        self.assertEqual(int(np.count_nonzero(m_iso._log_odds > 0.3)), 0)
+        m_iso.integrate_ultrasonic_pair(0.0, 0.0, 0.0, 300, 4000, AUX_SENS_US_FRONT, 0)
+        self.assertGreaterEqual(int(np.count_nonzero(m_iso._log_odds > 0.2)), 1)
+        self.assertLessEqual(int(np.count_nonzero(m_iso._log_odds > 0.2)), 2)
+
+        # 4) Stop-and-sweep keyframe + corridor PCA observability lock
+        m_corr = FallbackOccupancyMapper()
+        for xw in [i * 0.04 for i in range(-10, 60)]:
+            m_corr.integrate_wall_segment(xw, 0.70, xw + 0.04, 0.70, weight=1.6)
+            m_corr.integrate_wall_segment(xw, -0.70, xw + 0.04, -0.70, weight=1.6)
+        csm = CorrelativeScanMatcher2D(min_map_occ_cells=6, min_hit_rays=4)
+        submap_corr = [(0.1 * i, 0.70) for i in range(1, 15)] + [(0.1 * i, -0.70) for i in range(1, 15)]
+        mx_c, my_c, _myaw_c, matched_c = csm.match_submap(m_corr, 0.80, 0.06, 0.0, submap_corr)
+        if matched_c:
+            self.assertLess(abs(mx_c - 0.80), 0.03)
+        kf = KeyframeSubmapSLAM(settle_sec=0.0, sweep_target_rad=math.pi)
+        ekf_kf = PoseEkfSE2()
+        kf.begin_sweep(0.0, 0.0, 0.0, now=1.0)
+        kf.step_cmd(0.0, now=1.01)
+        self.assertEqual(kf.state, "SWEEP")
+        kf.accumulate_scan(0.0, 0.0, 0.0, res_flat.scan_ranges, res_flat.angle_min, res_flat.angle_increment)
+        self.assertGreater(len(kf._local_scans), 0)
+        kf.register_and_reset(m_corr, csm, ekf_kf, 0.0, 0.0, 0.0, now=2.0)
+        self.assertEqual(kf.keyframe_count, 1)
+
+        # 5) Keyframe-only TSDF & extruded wall alignment
+        s3d = Tof3DScanner(tof_yaw_deg=0.0)
+        r_unfused = s3d.process_frame(flat_mm, ROVER2WD_TOF_CELLS_8X8, 0.0, 0.0, 0.0, fuse_into_map=False)
+        self.assertEqual(int(np.count_nonzero(s3d.tsdf._w > 0)), 0)
+        self.assertEqual(r_unfused["walls_3d"], [])
+
+        m_room = FallbackOccupancyMapper()
+        for k in range(47):
+            ang = k * (2.0 * math.pi / 47.0)
+            cy, sy = math.cos(ang), math.sin(ang)
+            ox, oy, oz = 0.05 * cy, 0.05 * sy, 0.155
+            tof_k = []
+            for idx in range(64):
+                rx_u, ry_u, rz_u = float(RAY_LUT_8X8[idx, 0]), float(RAY_LUT_8X8[idx, 1]), float(RAY_LUT_8X8[idx, 2])
+                wx_u = rx_u * cy - ry_u * sy
+                wy_u = rx_u * sy + ry_u * cy
+                ts = []
+                for b in (-1.0, 1.0):
+                    if abs(wx_u) > 1e-4 and (b - ox) / wx_u > 0.1:
+                        ts.append((b - ox) / wx_u)
+                    if abs(wy_u) > 1e-4 and (b - oy) / wy_u > 0.1:
+                        ts.append((b - oy) / wy_u)
+                d_s = min(ts) if ts else 2.5
+                zh = oz + rz_u * d_s
+                tof_k.append(int(round(d_s * 1000.0)) if 0.02 < zh < 0.72 and d_s < 2.2 else 4000)
+            p_k = proj.project(tof_k, tof_resolution=ROVER2WD_TOF_CELLS_8X8)
+            m_room.integrate_scan(0.0, 0.0, ang, p_k.scan_ranges, p_k.angle_min, p_k.angle_increment, 0.06, 1.80, 0.05 * cy, 0.05 * sy)
+            occ_grid_dict = {
+                "width": m_room.width_cells,
+                "height": m_room.height_cells,
+                "resolution": m_room.resolution_m,
+                "origin": {"x": m_room.origin_x_m, "y": m_room.origin_y_m},
+                "data": m_room.get_occupancy_grid(),
+            }
+            s3d.process_frame(
+                tof_k,
+                ROVER2WD_TOF_CELLS_8X8,
+                0.0,
+                0.0,
+                ang,
+                linear_vel_mps=0.0,
+                angular_vel_radps=0.85,
+                gyro_xyz_radps=(0.0, 0.0, 0.85),
+                accel_xyz_mps2=(0.0, 0.0, 9.80665),
+                occ_grid=occ_grid_dict,
+                fuse_into_map=True,
+            )
+        snap_room = s3d.snapshot_scene_3d()
+        self.assertGreater(int(np.count_nonzero(s3d.tsdf._w > 0)), 0)
+        self.assertGreaterEqual(len(snap_room["walls_3d"]), 2)
+        for wall in snap_room["walls_3d"]:
+            mx_w = 0.5 * (float(wall["x0"]) + float(wall["x1"]))
+            my_w = 0.5 * (float(wall["y0"]) + float(wall["y1"]))
+            self.assertGreater(max(abs(mx_w), abs(my_w)), 0.82)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

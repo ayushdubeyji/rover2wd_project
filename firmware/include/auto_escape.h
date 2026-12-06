@@ -47,6 +47,11 @@ struct CasterStuckMonitor {
   bool ref_rear_us_ok = false;
 
   float ref_yaw_rad = 0.0f;
+  float last_yaw_rad = 0.0f;
+  bool has_last_yaw = false;
+  float yaw_spin_accum_rad = 0.0f;
+  float a_lin_x_dc = 0.0f;
+  bool a_lin_dc_init = false;
   float ckpt_x_m = 0.0f;
   float ckpt_y_m = 0.0f;
   float enc_travel_accum_m = 0.0f;
@@ -65,6 +70,8 @@ struct CasterStuckMonitor {
     window_start_ms = 0;
     window_armed = false;
     slip_suspected = false;
+    has_last_yaw = false;
+    yaw_spin_accum_rad = 0.0f;
     enc_travel_accum_m = 0.0f;
     imu_dv_x_accum = 0.0f;
     yaw_innov_ema = 0.0f;
@@ -76,11 +83,16 @@ struct CasterStuckMonitor {
     prev_ay = 0.0f;
     prev_gz = 0.0f;
     has_prev_imu = false;
+    a_lin_x_dc = 0.0f;
+    a_lin_dc_init = false;
     ref_front_us_mm = ROVER2WD_TOF_INVALID_MM;
     ref_rear_us_mm = ROVER2WD_TOF_INVALID_MM;
     ref_front_us_ok = false;
     ref_rear_us_ok = false;
     ref_yaw_rad = 0.0f;
+    last_yaw_rad = 0.0f;
+    has_last_yaw = false;
+    yaw_spin_accum_rad = 0.0f;
     ckpt_x_m = 0.0f;
     ckpt_y_m = 0.0f;
     memset(ref_col_mm, 0, sizeof(ref_col_mm));
@@ -99,6 +111,9 @@ struct CasterStuckMonitor {
                  uint16_t rear_us_mm) {
     window_start_ms = now_ms;
     ref_yaw_rad = odom_yaw_rad;
+    last_yaw_rad = odom_yaw_rad;
+    has_last_yaw = true;
+    yaw_spin_accum_rad = 0.0f;
     ckpt_x_m = odom_x_m;
     ckpt_y_m = odom_y_m;
     enc_travel_accum_m = 0.0f;
@@ -161,11 +176,22 @@ struct CasterStuckMonitor {
       has_prev_imu = true;
 
       const float grav_x = GRAVITY_MPS2 * 2.0f * (qx * qz - qw * qy);
-      a_lin_x = ax - grav_x;
+      const float raw_lin_x = ax - grav_x;
+      if (!a_lin_dc_init) {
+        a_lin_x_dc = raw_lin_x;
+        a_lin_dc_init = true;
+      } else {
+        a_lin_x_dc = 0.96f * a_lin_x_dc + 0.04f * raw_lin_x;
+      }
+      a_lin_x = raw_lin_x - a_lin_x_dc;
     }
 
     const float mean_drive = 0.5f * fabsf(static_cast<float>(applied_left + applied_right));
     const float diff_drive = fabsf(static_cast<float>(applied_right - applied_left));
+    const bool intended_straight =
+        ((applied_left > 170 && applied_right > 170) || (applied_left < -170 && applied_right < -170)) &&
+        (diff_drive <= 280.0f);
+    const bool intended_pivot = (diff_drive >= 300.0f) && (mean_drive <= 200.0f);
     const bool driving_strongly = (mean_drive > 220.0f) || (diff_drive > 300.0f);
 
     if (!driving_strongly) {
@@ -180,6 +206,12 @@ struct CasterStuckMonitor {
     }
 
     enc_travel_accum_m += fabsf(ds_center_m);
+    if (has_last_yaw) {
+      yaw_spin_accum_rad += fabsf(wrapPi(odom_yaw_rad - last_yaw_rad));
+    }
+    last_yaw_rad = odom_yaw_rad;
+    has_last_yaw = true;
+
     if (imu_ok) {
       imu_dv_x_accum += a_lin_x * dt_sec;
       if (dual_enc_healthy) {
@@ -188,9 +220,12 @@ struct CasterStuckMonitor {
       }
     }
 
-    // Evaluate net yaw change over the window instead of resetting on jitter gz spikes
+    // Only reset translational comparison baselines during INTENTIONAL pivot turns (not jammed-caster straight spins!)
     const float net_yaw_change = fabsf(wrapPi(odom_yaw_rad - ref_yaw_rad));
-    if (net_yaw_change >= 0.16f) {
+    const bool uncommanded_straight_spin =
+        intended_straight && imu_ok && ((net_yaw_change >= 0.22f) || (yaw_spin_accum_rad >= 0.28f));
+
+    if (!intended_straight && (net_yaw_change >= 0.16f)) {
       armWindow(now_ms, odom_x_m, odom_y_m, odom_yaw_rad,
                 tof_alive, col_min_mm, front_us_ok, front_us_mm, rear_us_ok, rear_us_mm);
       return false;
@@ -237,28 +272,29 @@ struct CasterStuckMonitor {
     const bool sensors_stationary = tof_stationary && front_us_stationary && rear_us_stationary;
     const bool us_stationary = front_us_stationary && rear_us_stationary;
 
-    // Early 220ms zero-slip freeze: halt phantom on-screen odometry immediately when wheels spin in place
+    // Early 220ms zero-slip freeze: halt phantom on-screen odometry immediately when wheels spin or caster pirouettes in place
     const bool early_tof_freeze =
         tof_alive && (valid_cols >= 2u) && (median_col_delta < 30u) && us_stationary &&
         ((enc_travel_accum_m >= 0.04f) || (yaw_innov_ema > 0.40f));
     const bool early_open_freeze =
         (valid_cols < 2u) && us_stationary && (vib_ema > 0.55f) &&
         (fabsf(imu_dv_x_accum) < 0.12f) && ((enc_travel_accum_m >= 0.04f) || (yaw_innov_ema > 0.40f));
-    slip_suspected = early_tof_freeze || early_open_freeze;
+    slip_suspected = early_tof_freeze || early_open_freeze || uncommanded_straight_spin;
 
     if (win_elapsed < 450u) {
       return false;
     }
 
-    const bool locked_enc_stall = ever_saw_enc_ticks && (fabsf(linear_vel_mps) < 0.04f);
+    const bool locked_enc_stall = ever_saw_enc_ticks && !intended_pivot && (fabsf(linear_vel_mps) < 0.04f);
+    const bool pivot_wedged = intended_pivot && imu_ok && (fabsf(gz) < 0.22f) && (net_yaw_change < 0.12f);
     const bool wheel_slip_travel = ever_saw_enc_ticks && (enc_travel_accum_m >= 0.08f) &&
-                                   (fabsf(imu_dv_x_accum) < 0.08f);
+                                   (fabsf(imu_dv_x_accum) < 0.10f);
     const bool yaw_slip = dual_enc_healthy && (yaw_innov_ema > 0.45f);
     const bool imu_vib_slip = (vib_ema > 0.45f);
     const bool closed_room_slip = sensors_stationary && (imu_vib_slip || wheel_slip_travel || yaw_slip);
     const bool open_room_slip = (valid_cols < 2u) && us_stationary &&
                                 (yaw_slip || (wheel_slip_travel && vib_ema > 0.40f));
-    const bool slip_or_vib_stuck = closed_room_slip || open_room_slip;
+    const bool slip_or_vib_stuck = closed_room_slip || open_room_slip || uncommanded_straight_spin || pivot_wedged;
 
     if (locked_enc_stall || slip_or_vib_stuck) {
       out_rollback = true;

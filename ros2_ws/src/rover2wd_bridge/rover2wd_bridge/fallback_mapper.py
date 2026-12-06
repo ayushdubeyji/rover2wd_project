@@ -439,7 +439,7 @@ class FallbackOccupancyMapper:
         if not self.in_bounds(gx0, gy0):
             return
 
-        free_clear_cap_m = min(range_max_m, 3.60)
+        free_clear_cap_m = min(range_max_m, 1.80)
         changed = False
 
         for idx, raw_r in enumerate(ranges):
@@ -528,9 +528,14 @@ class FallbackOccupancyMapper:
         sensor_offset_x_m: float,
         sensor_offset_y_m: float,
         pose_yaw_rad: float,
-        max_clear_m: float = 1.40,
-        half_fov_rad: float = 0.20,
+        max_clear_m: float = 0.45,
+        half_fov_rad: float = 0.0,
     ) -> None:
+        del max_clear_m, half_fov_rad
+        dist_m = float(range_mm) * 0.001
+        if range_mm < 25 or dist_m >= 0.45:
+            return
+
         cos_yaw = math.cos(pose_yaw_rad)
         sin_yaw = math.sin(pose_yaw_rad)
         sx = pose_x_m + sensor_offset_x_m * cos_yaw - sensor_offset_y_m * sin_yaw
@@ -539,38 +544,20 @@ class FallbackOccupancyMapper:
         if not self.in_bounds(gx0, gy0):
             return
 
-        dist_m = float(range_mm) * 0.001
-        is_hit = 0.025 <= dist_m < 2.00
-        if is_hit:
-            beam_offsets = (-half_fov_rad, -0.5 * half_fov_rad, 0.0, 0.5 * half_fov_rad, half_fov_rad)
-            for off in beam_offsets:
-                ang = cone_yaw_rad + off
-                ex = sx + dist_m * math.cos(ang)
-                ey = sy + dist_m * math.sin(ang)
-                gx1_chk, gy1_chk = self.world_to_grid(ex, ey)
-                if not self.in_bounds(gx1_chk, gy1_chk):
-                    self.ensure_world_bounds(ex - 0.2, ey - 0.2, ex + 0.2, ey + 0.2)
-                    gx0, gy0 = self.world_to_grid(sx, sy)
-                gx1, gy1 = self.world_to_grid(ex, ey)
-                cells = bresenham_line(gx0, gy0, gx1, gy1)
-                for cx, cy in cells[:-1]:
-                    self._add_log_odds(cx, cy, 0.65 * self.log_odds_miss)
-                end_x, end_y = cells[-1]
-                hit_gain = self.log_odds_hit if abs(off) < 0.12 else 0.70 * self.log_odds_hit
-                self._add_log_odds(end_x, end_y, hit_gain)
-            self._version += 1
-        elif range_mm >= 2000:
-            for off in (-0.10, 0.0, 0.10):
-                ang = cone_yaw_rad + off
-                ex = sx + max_clear_m * math.cos(ang)
-                ey = sy + max_clear_m * math.sin(ang)
-                gx1, gy1 = self.world_to_grid(ex, ey)
-                cells = bresenham_line(gx0, gy0, gx1, gy1)
-                for cx, cy in cells:
-                    if not self.in_bounds(cx, cy):
-                        break
-                    self._add_log_odds(cx, cy, 0.60 * self.log_odds_miss)
-            self._version += 1
+        # Strict glass/dark close-range fallback: single centerline ray only (<0.45m), low weight
+        ex = sx + dist_m * math.cos(cone_yaw_rad)
+        ey = sy + dist_m * math.sin(cone_yaw_rad)
+        gx1_chk, gy1_chk = self.world_to_grid(ex, ey)
+        if not self.in_bounds(gx1_chk, gy1_chk):
+            self.ensure_world_bounds(ex - 0.2, ey - 0.2, ex + 0.2, ey + 0.2)
+            gx0, gy0 = self.world_to_grid(sx, sy)
+        gx1, gy1 = self.world_to_grid(ex, ey)
+        cells = bresenham_line(gx0, gy0, gx1, gy1)
+        for cx, cy in cells[:-1]:
+            self._add_log_odds(cx, cy, 0.25 * self.log_odds_miss)
+        end_x, end_y = cells[-1]
+        self._add_log_odds(end_x, end_y, 0.38 * self.log_odds_hit)
+        self._version += 1
 
     def integrate_rear_range(
         self,
@@ -1076,6 +1063,287 @@ class CorrelativeScanMatcher2D:
             True,
         )
 
+    def match_submap(
+        self,
+        mapper: FallbackOccupancyMapper,
+        prior_x_m: float,
+        prior_y_m: float,
+        prior_yaw_rad: float,
+        submap_pts_world: Sequence[tuple[float, float]],
+    ) -> tuple[float, float, float, bool]:
+        if not self._ensure_likelihood_field(mapper):
+            return (prior_x_m, prior_y_m, prior_yaw_rad, False)
+        assert self._likelihood is not None
+        if len(submap_pts_world) < 10:
+            return (prior_x_m, prior_y_m, prior_yaw_rad, False)
+
+        pts_arr = np.asarray(submap_pts_world, dtype=np.float64)
+        dx_w = pts_arr[:, 0] - prior_x_m
+        dy_w = pts_arr[:, 1] - prior_y_m
+        c0 = math.cos(prior_yaw_rad)
+        s0 = math.sin(prior_yaw_rad)
+        lx = c0 * dx_w + s0 * dy_w
+        ly = -s0 * dx_w + c0 * dy_w
+
+        dyaws = np.linspace(-math.radians(9.0), math.radians(9.0), 13)
+        dxs = np.linspace(-0.15, 0.15, 11)
+        dys = np.linspace(-0.15, 0.15, 11)
+        gx_off, gy_off = np.meshgrid(dxs, dys, indexing="ij")
+        sdx = gx_off.ravel()
+        sdy = gy_off.ravel()
+        zero_a = 6
+        zero_t = 60  # center of 11x11
+
+        yaws = prior_yaw_rad + dyaws
+        cy = np.cos(yaws)[:, None]
+        sy = np.sin(yaws)[:, None]
+        rx = cy * lx[None, :] - sy * ly[None, :] + prior_x_m
+        ry = sy * lx[None, :] + cy * ly[None, :] + prior_y_m
+
+        wx = rx[:, None, :] + sdx[None, :, None]
+        wy = ry[:, None, :] + sdy[None, :, None]
+
+        inv_res = 1.0 / mapper.resolution_m
+        gx = np.floor((wx - mapper.origin_x_m) * inv_res).astype(np.intp)
+        gy = np.floor((wy - mapper.origin_y_m) * inv_res).astype(np.intp)
+        h, wid = self._likelihood.shape
+        inb = (gx >= 0) & (gx < wid) & (gy >= 0) & (gy < h)
+        gx_safe = np.clip(gx, 0, wid - 1)
+        gy_safe = np.clip(gy, 0, h - 1)
+
+        vals = np.where(inb, self._likelihood[gy_safe, gx_safe], 0.0)
+        pen_f = np.where(inb, self._free_pen[gy_safe, gx_safe], 0.0) if self._free_pen is not None else 0.0
+        raw_scores = np.mean(vals - pen_f, axis=2)
+        yaw_pen = 0.05 * (dyaws / max(1e-6, math.radians(9.0))) ** 2
+        xy_pen = 0.06 * ((sdx ** 2 + sdy ** 2) / (0.15 ** 2))
+        reg_scores = raw_scores - yaw_pen[:, None] - xy_pen[None, :]
+
+        zero_score = float(reg_scores[zero_a, zero_t])
+        flat_idx = int(np.argmax(reg_scores))
+        a_idx, t_idx = divmod(flat_idx, reg_scores.shape[1])
+        best_score = float(reg_scores[a_idx, t_idx])
+        best_raw = float(raw_scores[a_idx, t_idx])
+
+        if best_raw < 0.25 or (best_score - zero_score) < 0.018:
+            return (prior_x_m, prior_y_m, prior_yaw_rad, False)
+
+        corr_x = float(sdx[t_idx])
+        corr_y = float(sdy[t_idx])
+        pts_w = np.column_stack((rx[a_idx], ry[a_idx]))
+        if pts_w.shape[0] >= 6:
+            centered = pts_w - np.mean(pts_w, axis=0)
+            eigvals, eigvecs = np.linalg.eigh((centered.T @ centered) / max(1, pts_w.shape[0]))
+            if eigvals[1] > 1e-5 and (eigvals[0] / eigvals[1]) < 0.06:
+                normal_v = eigvecs[:, 0]
+                proj_n = corr_x * float(normal_v[0]) + corr_y * float(normal_v[1])
+                corr_x = proj_n * float(normal_v[0])
+                corr_y = proj_n * float(normal_v[1])
+
+        return (
+            float(prior_x_m + corr_x),
+            float(prior_y_m + corr_y),
+            wrap_angle_pi(float(prior_yaw_rad + dyaws[a_idx])),
+            True,
+        )
+
+
+class KeyframeSubmapSLAM:
+    """Stop-and-sweep keyframe manager for narrow-FOV VL53L5CX mapping."""
+
+    def __init__(
+        self,
+        distance_interval_m: float = 0.75,
+        yaw_interval_rad: float = 0.90,
+        settle_sec: float = 0.50,
+        sweep_target_rad: float = math.pi * 1.15,
+        sweep_w_radps: float = 1.05,
+        sweep_timeout_sec: float = 4.5,
+    ) -> None:
+        self.distance_interval_m = float(distance_interval_m)
+        self.yaw_interval_rad = float(yaw_interval_rad)
+        self.settle_sec = float(settle_sec)
+        self.sweep_target_rad = float(sweep_target_rad)
+        self.sweep_w_radps = float(sweep_w_radps)
+        self.sweep_timeout_sec = float(sweep_timeout_sec)
+        self.reset()
+
+    def reset(self, x_m: float = 0.0, y_m: float = 0.0, yaw_rad: float = 0.0) -> None:
+        self.state: str = "IDLE"
+        self.state_since: float = 0.0
+        self.keyframe_count: int = 0
+        self.last_keyframe_ts: float = 0.0
+        self.last_kf_x: float = float(x_m)
+        self.last_kf_y: float = float(y_m)
+        self.last_kf_yaw: float = float(yaw_rad)
+        self.anchor_x: float = float(x_m)
+        self.anchor_y: float = float(y_m)
+        self.anchor_yaw: float = float(yaw_rad)
+        self._prev_sweep_yaw: float = float(yaw_rad)
+        self.swept_rad: float = 0.0
+        self._target_sweep_rad: float = self.sweep_target_rad
+        self._local_scans: list[
+            tuple[float, float, float, tuple[float, ...], float, float, float, float, float, float]
+        ] = []
+        self._local_wall_pts: dict[tuple[int, int], tuple[float, float]] = {}
+
+    def needs_keyframe(self, x_m: float, y_m: float, yaw_rad: float, now: float) -> bool:
+        if self.state != "IDLE":
+            return False
+        if self.keyframe_count == 0:
+            return True
+        dist = math.hypot(x_m - self.last_kf_x, y_m - self.last_kf_y)
+        if dist >= self.distance_interval_m:
+            return True
+        dyaw = abs(wrap_angle_pi(yaw_rad - self.last_kf_yaw))
+        if dyaw >= self.yaw_interval_rad and dist >= 0.35:
+            return True
+        return False
+
+    def begin_sweep(
+        self,
+        x_m: float,
+        y_m: float,
+        yaw_rad: float,
+        now: float,
+        target_rad: float | None = None,
+    ) -> None:
+        self.state = "SETTLE"
+        self.state_since = float(now)
+        self.anchor_x = float(x_m)
+        self.anchor_y = float(y_m)
+        self.anchor_yaw = float(yaw_rad)
+        self._prev_sweep_yaw = float(yaw_rad)
+        self.swept_rad = 0.0
+        self._target_sweep_rad = float(target_rad if target_rad is not None else self.sweep_target_rad)
+        self._local_scans.clear()
+        self._local_wall_pts.clear()
+
+    def step_cmd(self, yaw_rad: float, now: float) -> tuple[float, float, str]:
+        if self.state == "SETTLE":
+            if (now - self.state_since) >= self.settle_sec:
+                self.state = "SWEEP"
+                self.state_since = float(now)
+                self._prev_sweep_yaw = float(yaw_rad)
+                self.swept_rad = 0.0
+                return (0.0, self.sweep_w_radps, "SWEEP")
+            return (0.0, 0.0, "SETTLE")
+        if self.state == "SWEEP":
+            dyaw = wrap_angle_pi(yaw_rad - self._prev_sweep_yaw)
+            self._prev_sweep_yaw = float(yaw_rad)
+            self.swept_rad += abs(dyaw)
+            if self.swept_rad >= self._target_sweep_rad or (now - self.state_since) >= self.sweep_timeout_sec:
+                return (0.0, 0.0, "READY")
+            return (0.0, self.sweep_w_radps, "SWEEP")
+        return (0.0, 0.0, "IDLE")
+
+    def accumulate_scan(
+        self,
+        pose_x_m: float,
+        pose_y_m: float,
+        pose_yaw_rad: float,
+        scan_ranges: Sequence[float],
+        angle_min_rad: float,
+        angle_increment_rad: float,
+        range_min_m: float = 0.06,
+        range_max_m: float = 1.80,
+        sensor_offset_x_m: float = 0.050,
+        sensor_offset_y_m: float = 0.0,
+        wall_pts_xy: Sequence[tuple[float, float]] = (),
+    ) -> None:
+        if self.state != "SWEEP":
+            return
+        r_tup = tuple(float(r) for r in scan_ranges)
+        self._local_scans.append((
+            float(pose_x_m),
+            float(pose_y_m),
+            float(pose_yaw_rad),
+            r_tup,
+            float(angle_min_rad),
+            float(angle_increment_rad),
+            float(range_min_m),
+            float(range_max_m),
+            float(sensor_offset_x_m),
+            float(sensor_offset_y_m),
+        ))
+        if wall_pts_xy:
+            for wx, wy in wall_pts_xy:
+                key = (int(math.floor(wx / 0.04)), int(math.floor(wy / 0.04)))
+                self._local_wall_pts[key] = (float(wx), float(wy))
+            return
+        cy = math.cos(pose_yaw_rad)
+        sy = math.sin(pose_yaw_rad)
+        sx = pose_x_m + cy * sensor_offset_x_m - sy * sensor_offset_y_m
+        sy_w = pose_y_m + sy * sensor_offset_x_m + cy * sensor_offset_y_m
+        for idx, raw_r in enumerate(r_tup):
+            if math.isnan(raw_r) or math.isinf(raw_r) or raw_r < range_min_m or raw_r >= range_max_m:
+                continue
+            ang = pose_yaw_rad + angle_min_rad + idx * angle_increment_rad
+            wx = sx + raw_r * math.cos(ang)
+            wy = sy_w + raw_r * math.sin(ang)
+            key = (int(math.floor(wx / 0.04)), int(math.floor(wy / 0.04)))
+            self._local_wall_pts[key] = (wx, wy)
+
+    def register_and_reset(
+        self,
+        mapper: FallbackOccupancyMapper,
+        scan_matcher: CorrelativeScanMatcher2D,
+        ekf: PoseEkfSE2,
+        pose_x_m: float,
+        pose_y_m: float,
+        pose_yaw_rad: float,
+        now: float,
+    ) -> tuple[float, float, float, bool]:
+        pts_w = list(self._local_wall_pts.values())
+        matched = False
+        corr_x = pose_x_m
+        corr_y = pose_y_m
+        corr_yaw = pose_yaw_rad
+        if self.keyframe_count > 0 and len(pts_w) >= 10:
+            mx, my, myaw, matched = scan_matcher.match_submap(
+                mapper, pose_x_m, pose_y_m, pose_yaw_rad, pts_w
+            )
+            if matched:
+                ekf.update_odom_xy(mx, my, r_xy=0.015)
+                corr_x, corr_y, corr_yaw = ekf.update_yaw(myaw, r_yaw=0.0020)
+
+        dx_c = corr_x - pose_x_m
+        dy_c = corr_y - pose_y_m
+        dyaw_c = wrap_angle_pi(corr_yaw - pose_yaw_rad)
+        cdy = math.cos(dyaw_c)
+        sdy = math.sin(dyaw_c)
+
+        for sx_p, sy_p, syaw_p, r_tup, a_min, a_inc, r_min, r_max, off_x, off_y in self._local_scans:
+            if matched:
+                rx_rel = sx_p - pose_x_m
+                ry_rel = sy_p - pose_y_m
+                ux = corr_x + cdy * rx_rel - sdy * ry_rel
+                uy = corr_y + sdy * rx_rel + cdy * ry_rel
+                uyaw = wrap_angle_pi(syaw_p + dyaw_c)
+            else:
+                ux, uy, uyaw = sx_p, sy_p, syaw_p
+            mapper.integrate_scan(
+                pose_x_m=ux,
+                pose_y_m=uy,
+                pose_yaw_rad=uyaw,
+                ranges=r_tup,
+                angle_min_rad=a_min,
+                angle_increment_rad=a_inc,
+                range_min_m=r_min,
+                range_max_m=r_max,
+                sensor_offset_x_m=off_x,
+                sensor_offset_y_m=off_y,
+            )
+
+        self.keyframe_count += 1
+        self.last_keyframe_ts = float(now)
+        self.last_kf_x = float(corr_x)
+        self.last_kf_y = float(corr_y)
+        self.last_kf_yaw = float(corr_yaw)
+        self.state = "IDLE"
+        self._local_scans.clear()
+        self._local_wall_pts.clear()
+        return (float(corr_x), float(corr_y), float(corr_yaw), matched)
+
 
 class FrontierExplorer2D:
     """Active frontier detector for MODE_AUTO_MAP: finds best reachable free-unknown boundary."""
@@ -1097,7 +1365,7 @@ class FrontierExplorer2D:
         obs = mapper._observed
         if not np.any(obs):
             return None
-        free = obs & (mapper._log_odds <= -0.55)
+        free = obs & (mapper._log_odds <= -0.30)
         unknown = ~obs
         if not np.any(free) or not np.any(unknown):
             return None

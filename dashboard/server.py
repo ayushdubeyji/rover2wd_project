@@ -33,6 +33,7 @@ from rover2wd_bridge.fallback_mapper import (
     CorrelativeScanMatcher2D,
     FallbackOccupancyMapper as BresenhamOccupancyMapper,
     FrontierExplorer2D,
+    KeyframeSubmapSLAM,
     PoseEkfSE2,
     wrap_angle_pi,
 )
@@ -497,6 +498,19 @@ class StandaloneUdpRuntime:
         self.tof_yaw_deg = 0.0 if enable_sim else 180.0
         self.scanner_3d = Tof3DScanner(tof_yaw_deg=self.tof_yaw_deg)
         self.frontier_explorer = FrontierExplorer2D()
+        self.kf_slam = KeyframeSubmapSLAM(
+            distance_interval_m=0.75,
+            yaw_interval_rad=0.90,
+            settle_sec=0.08 if enable_sim else 0.50,
+            sweep_target_rad=math.pi * (0.85 if enable_sim else 1.15),
+            sweep_w_radps=2.30 if enable_sim else 1.05,
+            sweep_timeout_sec=2.1 if enable_sim else 4.8,
+        )
+        self._pose_history: deque[tuple[float, float, float, float]] = deque(maxlen=40)
+        self._kf_3d_frames: list[tuple[tuple[int, ...], int, float, float, float, float, float, float, float]] = []
+        self._last_nonkf_3d_pose: tuple[float, float, float] | None = None
+        self._last_rover_mode: int | None = None
+        self._last_rover_estop: bool = False
         self._auto_map_dwell_until = 0.0
         self._auto_map_complete = False
         self.projector = TofFrustumProjector(mount_yaw_deg=self.tof_yaw_deg)
@@ -906,7 +920,7 @@ class StandaloneUdpRuntime:
                 pyaw_aux = self.state.pose_yaw
                 lin_aux = abs(self.state.linear_vel_mps)
                 ang_aux = abs(self.state.angular_vel_radps)
-            if lin_aux >= 0.025 or ang_aux >= 0.12 or (self._scan_integrate_counter % 10 == 0):
+            if lin_aux >= 0.025 or ang_aux >= 0.12:
                 self.mapper.integrate_ultrasonic_pair(
                     px_aux,
                     py_aux,
@@ -979,6 +993,8 @@ class StandaloneUdpRuntime:
             odom_y_m=latest_pkt.odom_y_m,
             odom_yaw_rad=latest_pkt.odom_yaw_rad,
         )
+        self._pose_history.append((now, pose_x, pose_y, pose_yaw))
+        tof_x, tof_y, tof_yaw = self._lookup_delayed_pose(now - 0.060, pose_x, pose_y, pose_yaw)
 
         active_cells = latest_pkt.active_tof_cells()
         proj = self.projector.project(
@@ -991,59 +1007,83 @@ class StandaloneUdpRuntime:
 
         moved_enough = (
             self._last_integ_pose is None
-            or math.hypot(pose_x - self._last_integ_pose[0], pose_y - self._last_integ_pose[1]) >= 0.015
-            or abs(wrap_angle_pi(pose_yaw - self._last_integ_pose[2])) >= 0.030
+            or math.hypot(tof_x - self._last_integ_pose[0], tof_y - self._last_integ_pose[1]) >= 0.015
+            or abs(wrap_angle_pi(tof_yaw - self._last_integ_pose[2])) >= 0.030
             or abs(latest_pkt.linear_vel_mps) >= 0.03
             or abs(latest_pkt.angular_vel_radps) >= 0.12
         )
         self._stationary_skip_counter = 0 if moved_enough else (self._stationary_skip_counter + 1)
-        allow_map_fuse = moved_enough or (self._stationary_skip_counter % 12 == 1)
-
-        if allow_map_fuse and (self._scan_integrate_counter & 1) == 0 and not bool(latest_pkt.status_flags & STATUS_360_SPIN_ACTIVE):
-            with self.state.lock:
-                f_us = self.state.side_left_mm if (self.state.aux_sensor_mask & AUX_SENS_US_FRONT) else None
-                r_us = self.state.rear_mm if (self.state.aux_sensor_mask & AUX_SENS_US_REAR) else None
-            mx, my, myaw, matched = self.scan_matcher.match_scan(
-                self.mapper,
-                pose_x,
-                pose_y,
-                pose_yaw,
-                proj.scan_ranges,
-                proj.angle_min,
-                proj.angle_increment,
-                proj.range_min,
-                proj.range_max,
-                front_us_mm=f_us,
-                rear_us_mm=r_us,
-            )
-            if matched:
-                self.ekf.update_odom_xy(mx, my, r_xy=0.020)
-                pose_x, pose_y, pose_yaw = self.ekf.update_yaw(myaw, r_yaw=0.0025)
+        allow_map_fuse = moved_enough
 
         yaw_rad_off = math.radians(self.tof_yaw_deg)
-        if allow_map_fuse:
-            self._last_integ_pose = (pose_x, pose_y, pose_yaw)
-            self.mapper.integrate_scan(
-                pose_x_m=pose_x,
-                pose_y_m=pose_y,
-                pose_yaw_rad=pose_yaw,
-                ranges=proj.scan_ranges,
-                angle_min_rad=proj.angle_min,
-                angle_increment_rad=proj.angle_increment,
-                range_min_m=proj.range_min,
-                range_max_m=proj.range_max,
-                sensor_offset_x_m=0.050 * math.cos(yaw_rad_off),
-                sensor_offset_y_m=0.050 * math.sin(yaw_rad_off),
-            )
         tof_pitch_cur = self.state.tuning.tof_pitch_deg
         with self.state.lock:
             occ_grid_cur = self.state.fallback_grid
+
+        with self._cmd_lock:
+            kf_state = self.kf_slam.state
+            desired_mode_now = self._desired_mode
+
+        if kf_state == "SETTLE":
+            fuse_3d_now = False
+        elif kf_state == "SWEEP":
+            fuse_3d_now = False
+            with self._cmd_lock:
+                if self.kf_slam.state == "SWEEP":
+                    self.kf_slam.accumulate_scan(
+                        tof_x,
+                        tof_y,
+                        tof_yaw,
+                        proj.scan_ranges,
+                        proj.angle_min,
+                        proj.angle_increment,
+                        proj.range_min,
+                        min(proj.range_max, 1.80),
+                        sensor_offset_x_m=0.050 * math.cos(yaw_rad_off),
+                        sensor_offset_y_m=0.050 * math.sin(yaw_rad_off),
+                    )
+                    if len(self._kf_3d_frames) < 56:
+                        self._kf_3d_frames.append((
+                            tuple(int(v) for v in active_cells),
+                            int(latest_pkt.tof_resolution),
+                            tof_x,
+                            tof_y,
+                            tof_yaw,
+                            roll_deg_cur,
+                            pitch_deg_cur,
+                            tof_pitch_cur,
+                            dt,
+                        ))
+        else:
+            if allow_map_fuse:
+                self._last_integ_pose = (tof_x, tof_y, tof_yaw)
+                self.mapper.integrate_scan(
+                    pose_x_m=tof_x,
+                    pose_y_m=tof_y,
+                    pose_yaw_rad=tof_yaw,
+                    ranges=proj.scan_ranges,
+                    angle_min_rad=proj.angle_min,
+                    angle_increment_rad=proj.angle_increment,
+                    range_min_m=proj.range_min,
+                    range_max_m=min(proj.range_max, 1.80),
+                    sensor_offset_x_m=0.050 * math.cos(yaw_rad_off),
+                    sensor_offset_y_m=0.050 * math.sin(yaw_rad_off),
+                )
+            kf_step_due = allow_map_fuse and (
+                self._last_nonkf_3d_pose is None
+                or math.hypot(tof_x - self._last_nonkf_3d_pose[0], tof_y - self._last_nonkf_3d_pose[1]) >= 0.40
+                or abs(wrap_angle_pi(tof_yaw - self._last_nonkf_3d_pose[2])) >= 0.55
+            )
+            fuse_3d_now = bool(kf_step_due and desired_mode_now != MODE_AUTO_MAP)
+            if fuse_3d_now:
+                self._last_nonkf_3d_pose = (tof_x, tof_y, tof_yaw)
+
         scan3d_res = self.scanner_3d.process_frame(
             tof_mm=active_cells,
             tof_resolution=latest_pkt.tof_resolution,
-            pose_x_m=pose_x,
-            pose_y_m=pose_y,
-            pose_yaw_rad=pose_yaw,
+            pose_x_m=tof_x,
+            pose_y_m=tof_y,
+            pose_yaw_rad=tof_yaw,
             roll_deg=roll_deg_cur,
             pitch_deg=pitch_deg_cur,
             tof_pitch_deg=tof_pitch_cur,
@@ -1053,26 +1093,46 @@ class StandaloneUdpRuntime:
             accel_xyz_mps2=(latest_pkt.accel_x_mps2, latest_pkt.accel_y_mps2, latest_pkt.accel_z_mps2),
             dt_sec=dt,
             occ_grid=occ_grid_cur,
-            fuse_into_map=allow_map_fuse,
+            fuse_into_map=fuse_3d_now,
         )
-        if allow_map_fuse and self.scanner_3d.frame_count % 8 == 0:
+        if fuse_3d_now:
             for x0, y0, x1, y1 in scan3d_res.get("wall_segments", ()):
-                self.mapper.integrate_wall_segment(x0, y0, x1, y1, weight=0.20)
+                self.mapper.integrate_wall_segment(x0, y0, x1, y1, weight=0.18)
 
         self._scan_integrate_counter += 1
         if self._scan_integrate_counter % 5 == 0:
             self._refresh_fallback_grid_state()
 
         spin_now = bool(latest_pkt.status_flags & STATUS_360_SPIN_ACTIVE)
+        rover_estop_now = bool(latest_pkt.status_flags & STATUS_ESTOP_ACTIVE) or (latest_pkt.mode == MODE_ESTOP)
+        clear_nav_from_s3 = False
         with self._cmd_lock:
             driving_now = (now - self._last_drive_input_ts) <= CMD_WATCHDOG_S
-            if (
-                (self._prev_rover_spin_active and not spin_now)
-                or ((now - self._explicit_mode_ts) > 0.45 and not self.goal_ctrl.active and not driving_now)
-            ):
-                self._desired_mode = latest_pkt.mode
-                self._estop_latched = bool(latest_pkt.status_flags & STATUS_ESTOP_ACTIVE) or (latest_pkt.mode == MODE_ESTOP)
+            s3_mode_changed = (
+                self._last_rover_mode is not None
+                and latest_pkt.mode != self._last_rover_mode
+            )
+            s3_estop_changed = rover_estop_now != self._last_rover_estop
+            if (now - self._explicit_mode_ts) > 0.45:
+                if s3_estop_changed or s3_mode_changed:
+                    self._desired_mode = latest_pkt.mode
+                    self._estop_latched = rover_estop_now
+                    self.goal_ctrl.cancel()
+                    self.kf_slam.reset(pose_x, pose_y, pose_yaw)
+                    self._kf_3d_frames.clear()
+                    clear_nav_from_s3 = True
+                elif (
+                    (self._prev_rover_spin_active and not spin_now)
+                    or (not self.goal_ctrl.active and self.kf_slam.state == "IDLE" and not driving_now)
+                ):
+                    self._desired_mode = latest_pkt.mode
+                    self._estop_latched = rover_estop_now
+            self._last_rover_mode = latest_pkt.mode
+            self._last_rover_estop = rover_estop_now
             self._prev_rover_spin_active = spin_now
+        if clear_nav_from_s3:
+            with self.state.lock:
+                self.state.nav_goal = None
 
         with self.state.lock:
             self.state.connected = True
@@ -1202,7 +1262,37 @@ class StandaloneUdpRuntime:
                     ang_w = (str_pm / 1000.0) * MAX_ANGULAR_VEL_RADPS
                     should_send = True
                 elif mode == MODE_AUTO_MAP and link_alive:
-                    if self.goal_ctrl.active:
+                    kf_frames_to_commit: list[tuple[tuple[int, ...], int, float, float, float, float, float, float, float]] | None = None
+                    kf_shift = (0.0, 0.0, 0.0, 0.0, 0.0)
+                    if self.kf_slam.state in ("SETTLE", "SWEEP"):
+                        lin_kf, ang_kf, kf_status = self.kf_slam.step_cmd(pyaw, now)
+                        if kf_status == "READY":
+                            corr_x, corr_y, corr_yaw, matched_kf = self.kf_slam.register_and_reset(
+                                self.mapper, self.scan_matcher, self.ekf, px, py, pyaw, now
+                            )
+                            dyaw_kf = wrap_angle_pi(corr_yaw - pyaw)
+                            kf_shift = (px, py, corr_x, corr_y, dyaw_kf)
+                            kf_frames_to_commit = list(self._kf_3d_frames)
+                            self._kf_3d_frames.clear()
+                            self._last_integ_pose = (corr_x, corr_y, corr_yaw)
+                            self._auto_map_dwell_until = now + 0.12
+                            lin_v, ang_w = (0.0, 0.0)
+                            self._trailing_stop_packets = 2
+                        else:
+                            lin_v, ang_w = lin_kf, ang_kf
+                        should_send = True
+                    elif self.kf_slam.needs_keyframe(px, py, pyaw, now) and (
+                        self.kf_slam.keyframe_count == 0
+                        or not self.goal_ctrl.active
+                        or math.hypot(px - self.kf_slam.last_kf_x, py - self.kf_slam.last_kf_y) >= self.kf_slam.distance_interval_m
+                    ):
+                        self.goal_ctrl.cancel()
+                        clear_goal = True
+                        self._kf_3d_frames.clear()
+                        self.kf_slam.begin_sweep(px, py, pyaw, now)
+                        lin_v, ang_w = (0.0, 0.0)
+                        should_send = True
+                    elif self.goal_ctrl.active:
                         lin_v, ang_w, arrived = self.goal_ctrl.compute_cmd(
                             px,
                             py,
@@ -1226,7 +1316,7 @@ class StandaloneUdpRuntime:
                         should_send = True
                         if arrived:
                             clear_goal = True
-                            self._auto_map_dwell_until = now + 0.55
+                            self._auto_map_dwell_until = now + 0.25
                             self._trailing_stop_packets = 2
                     elif not self._auto_map_complete and now >= self._auto_map_dwell_until:
                         nxt = self.frontier_explorer.pick_next_frontier(self.mapper, px, py)
@@ -1297,6 +1387,77 @@ class StandaloneUdpRuntime:
             with self._io_lock:
                 self._send_packet(tuning_resend_pkt)
 
+        if "kf_frames_to_commit" in locals() and kf_frames_to_commit:
+            self._commit_keyframe_3d(kf_frames_to_commit, kf_shift)
+
+    def _lookup_delayed_pose(
+        self,
+        target_ts: float,
+        fallback_x: float,
+        fallback_y: float,
+        fallback_yaw: float,
+    ) -> tuple[float, float, float]:
+        hist = self._pose_history
+        if not hist:
+            return (fallback_x, fallback_y, fallback_yaw)
+        if target_ts <= hist[0][0]:
+            return (hist[0][1], hist[0][2], hist[0][3])
+        if target_ts >= hist[-1][0]:
+            return (hist[-1][1], hist[-1][2], hist[-1][3])
+        for i in range(len(hist) - 1):
+            t0, x0, y0, yaw0 = hist[i]
+            t1, x1, y1, yaw1 = hist[i + 1]
+            if t0 <= target_ts <= t1:
+                alpha = (target_ts - t0) / max(1e-6, t1 - t0)
+                return (
+                    x0 + alpha * (x1 - x0),
+                    y0 + alpha * (y1 - y0),
+                    wrap_angle_pi(yaw0 + alpha * wrap_angle_pi(yaw1 - yaw0)),
+                )
+        return (fallback_x, fallback_y, fallback_yaw)
+
+    def _commit_keyframe_3d(
+        self,
+        frames: list[tuple[tuple[int, ...], int, float, float, float, float, float, float, float]],
+        shift: tuple[float, float, float, float, float],
+    ) -> None:
+        self._refresh_fallback_grid_state()
+        with self.state.lock:
+            occ_grid_cur = self.state.fallback_grid
+        px0, py0, corr_x, corr_y, dyaw_kf = shift
+        cdy = math.cos(dyaw_kf)
+        sdy = math.sin(dyaw_kf)
+        last_walls: list[tuple[float, float, float, float]] = []
+        stride = max(1, len(frames) // 16)
+        batch = frames[::stride]
+        for idx, (active_cells, res, fx, fy, fyaw, r_deg, p_deg, tp_deg, f_dt) in enumerate(batch):
+            rx = fx - px0
+            ry = fy - py0
+            ux = corr_x + cdy * rx - sdy * ry
+            uy = corr_y + sdy * rx + cdy * ry
+            uyaw = wrap_angle_pi(fyaw + dyaw_kf)
+            is_last = idx == len(batch) - 1
+            res3d = self.scanner_3d.process_frame(
+                tof_mm=active_cells,
+                tof_resolution=res,
+                pose_x_m=ux,
+                pose_y_m=uy,
+                pose_yaw_rad=uyaw,
+                roll_deg=r_deg,
+                pitch_deg=p_deg,
+                tof_pitch_deg=tp_deg,
+                occ_grid=occ_grid_cur,
+                fuse_into_map=True,
+                dt_sec=f_dt,
+                extract_surfaces=is_last,
+                force_extract=is_last,
+            )
+            if is_last:
+                last_walls = res3d.get("wall_segments", [])
+        for x0, y0, x1, y1 in last_walls:
+            self.mapper.integrate_wall_segment(x0, y0, x1, y1, weight=0.18)
+        self._refresh_fallback_grid_state()
+
     def handle_command(self, cmd: str, msg: dict[str, Any]) -> tuple[bool, str]:
         if cmd == "set_mode":
             mode_val = parse_mode_value(msg.get("mode", MODE_MANUAL))
@@ -1312,9 +1473,17 @@ class StandaloneUdpRuntime:
                     self._desired_mode = mode_val
                     if mode_val not in (MODE_ROS2_NAV, MODE_AUTO_MAP):
                         self.goal_ctrl.cancel()
+                        self.kf_slam.reset()
+                        self._kf_3d_frames.clear()
                     if mode_val == MODE_AUTO_MAP:
                         self._auto_map_complete = False
-                        self._auto_map_dwell_until = time.monotonic() + 0.45
+                        self._auto_map_dwell_until = time.monotonic() + 0.05
+                        with self.state.lock:
+                            cur_px = self.state.pose_x
+                            cur_py = self.state.pose_y
+                            cur_pyaw = self.state.pose_yaw
+                        self.kf_slam.reset(cur_px, cur_py, cur_pyaw)
+                        self._kf_3d_frames.clear()
             if mode_val not in (MODE_ROS2_NAV, MODE_AUTO_MAP):
                 with self.state.lock:
                     self.state.nav_goal = None
@@ -1444,6 +1613,10 @@ class StandaloneUdpRuntime:
             with self._cmd_lock:
                 self._pending_zero_odom_pulse = 3
                 self.goal_ctrl.cancel()
+                self.kf_slam.reset(0.0, 0.0, 0.0)
+                self._kf_3d_frames.clear()
+                self._pose_history.clear()
+                self._last_nonkf_3d_pose = None
             self.ekf.reset(0.0, 0.0, 0.0)
             self._last_integ_pose = None
             self._stationary_skip_counter = 0
@@ -1468,6 +1641,11 @@ class StandaloneUdpRuntime:
             self.scan_matcher.reset()
             self.scanner_3d.reset()
             self.frontier_explorer.reset()
+            with self._cmd_lock:
+                self.kf_slam.reset()
+                self._kf_3d_frames.clear()
+                self._pose_history.clear()
+                self._last_nonkf_3d_pose = None
             self._last_integ_pose = None
             self._stationary_skip_counter = 0
             self._auto_map_complete = False
@@ -1484,6 +1662,11 @@ class StandaloneUdpRuntime:
             self.mapper.reset()
             self.scan_matcher.reset()
             self.scanner_3d.reset()
+            with self._cmd_lock:
+                self.kf_slam.reset()
+                self._kf_3d_frames.clear()
+                self._pose_history.clear()
+                self._last_nonkf_3d_pose = None
             self._last_integ_pose = None
             self._stationary_skip_counter = 0
             self._refresh_fallback_grid_state()
@@ -1542,6 +1725,16 @@ class StandaloneUdpRuntime:
                     self._manual_permille = (0, 0)
                     self._semi_auto_permille = (0, 0)
                     self.goal_ctrl.cancel()
+                    self.kf_slam.settle_sec = 0.08 if self.enable_sim else 0.50
+                    self.kf_slam.sweep_target_rad = math.pi * (0.85 if self.enable_sim else 1.15)
+                    self.kf_slam.sweep_w_radps = 2.30 if self.enable_sim else 1.05
+                    self.kf_slam.sweep_timeout_sec = 2.1 if self.enable_sim else 4.8
+                    self.kf_slam.reset(0.0, 0.0, 0.0)
+                    self._kf_3d_frames.clear()
+                    self._pose_history.clear()
+                    self._last_nonkf_3d_pose = None
+                    self._last_rover_mode = None
+                    self._last_rover_estop = False
                 self._last_pkt_ts_ms = None
                 self._prev_rover_spin_active = False
                 self._latest_proj = None

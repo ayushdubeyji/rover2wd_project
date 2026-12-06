@@ -170,7 +170,7 @@
     const v = 1.0 - (2.0 * (r + 0.5)) / 16.0;
     for (let c = 0; c < 16; c += 1) {
       const u = (2.0 * (c + 0.5)) / 16.0 - 1.0;
-      depth16Dirs.push(new THREE.Vector3(u * tanHalf, v * tanHalf, -1.0).normalize());
+      depth16Dirs.push(new THREE.Vector3(u * tanHalf, v * tanHalf, -1.0));
     }
   }
 
@@ -375,7 +375,7 @@
     const v = 1.0 - (2.0 * (r + 0.5)) / 8.0; // +1 top .. -1 bottom
     for (let c = 0; c < 8; c += 1) {
       const u = (2.0 * (c + 0.5)) / 8.0 - 1.0; // -1 left .. +1 right
-      const vec = new THREE.Vector3(u * tanHalf, v * tanHalf, -1.0).normalize();
+      const vec = new THREE.Vector3(u * tanHalf, v * tanHalf, -1.0);
       rayDirs.push(vec);
     }
   }

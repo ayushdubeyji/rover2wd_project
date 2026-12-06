@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import math
+from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Sequence
@@ -21,11 +22,12 @@ TOF_FOV_DEG = 45.0
 TOF_INVALID_MM = 3950.0
 TOF_MIN_M = 0.06
 TOF_MAX_M = 3.50
+TOF_WALL_MAX_M = 1.80
 GRAVITY_MPS2 = 9.80665
 
 
 def build_ray_lut(dim: int = 8, fov_deg: float = TOF_FOV_DEG) -> np.ndarray:
-    """Row-major unit rays (dim*dim, 3) in sensor frame (+X fwd, +Y left, +Z up)."""
+    """Row-major planar optical-axis projection vectors (dim*dim, 3) in sensor frame (+X fwd Z_s, +Y left, +Z up)."""
     step = math.radians(fov_deg) / float(dim)
     half = 0.5 * (dim - 1)
     rays = np.empty((dim * dim, 3), dtype=np.float64)
@@ -34,8 +36,7 @@ def build_ray_lut(dim: int = 8, fov_deg: float = TOF_FOV_DEG) -> np.ndarray:
         tz = math.tan((half - r) * step)
         for c in range(dim):
             ty = math.tan((half - c) * step)
-            inv = 1.0 / math.sqrt(1.0 + ty * ty + tz * tz)
-            rays[idx] = (inv, ty * inv, tz * inv)
+            rays[idx] = (1.0, ty, tz)
             idx += 1
     return rays
 
@@ -384,7 +385,7 @@ class TsdfVoxelMap3D:
 
     def __init__(
         self,
-        voxel_m: float = 0.055,
+        voxel_m: float = 0.050,
         xy_span_m: float = 8.8,
         z_min_m: float = -0.06,
         z_max_m: float = 0.78,
@@ -421,15 +422,20 @@ class TsdfVoxelMap3D:
             return
         step = self.voxel_m * 0.90
         inv_v = 1.0 / self.voxel_m
-        max_clear_m = 2.60
+        max_clear_m = 1.80
 
         for idx in range(ray_dirs_world.shape[0]):
             d_meas = float(dists_m[idx])
             hit = bool(is_hit[idx])
-            ray = ray_dirs_world[idx]
+            raw_ray = ray_dirs_world[idx]
+            r_norm = float(np.linalg.norm(raw_ray))
+            if r_norm < 1e-6:
+                continue
+            ray = raw_ray / r_norm
+            d_ray = d_meas * r_norm
             w_pt = float(point_weights[idx]) if idx < len(point_weights) else 1.0
 
-            d_end = min(3.40, d_meas + self.trunc_m) if hit else max_clear_m
+            d_end = min(TOF_WALL_MAX_M + self.trunc_m, d_ray + self.trunc_m) if hit else max_clear_m
             if d_end <= 0.14:
                 continue
             ts = np.arange(0.14, d_end, step, dtype=np.float64)
@@ -446,9 +452,9 @@ class TsdfVoxelMap3D:
             ts = ts[inb]
             gx, gy, gz = gx[inb], gy[inb], gz[inb]
             if hit:
-                sdf = np.clip((d_meas - ts) / self.trunc_m, -1.0, 1.0).astype(np.float32)
-                near = ts >= (d_meas - self.trunc_m)
-                range_conf = 1.0 / (0.45 + 0.35 * d_meas * d_meas)
+                sdf = np.clip((d_ray - ts) / self.trunc_m, -1.0, 1.0).astype(np.float32)
+                near = ts >= (d_ray - self.trunc_m)
+                range_conf = 1.0 / (0.45 + 0.35 * d_ray * d_ray)
                 dw = np.where(near, w_pt * range_conf, 0.22).astype(np.float32)
             else:
                 sdf = np.ones(ts.shape[0], dtype=np.float32)
@@ -458,7 +464,7 @@ class TsdfVoxelMap3D:
             np.add.at(self._w, (gz, gy, gx), dw)
         self._dirty = True
 
-    def wall_projection_with_heights(self, z_lo_m: float = 0.09, z_hi_m: float = 0.58) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    def wall_projection_with_heights(self, z_lo_m: float = 0.08, z_hi_m: float = 0.45) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         """Return (wall_score_2d [ny, nx], z_low_2d, z_high_2d) in XY plane."""
         k0 = max(0, int(math.floor((z_lo_m - self.oz) / self.voxel_m)))
         k1 = min(self.nz, int(math.ceil((z_hi_m - self.oz) / self.voxel_m)))
@@ -834,9 +840,10 @@ class Tof3DScanner:
         self.tof_yaw_deg = float(tof_yaw_deg)
         self.imu_fusion = ImuHostFusion(sample_rate_hz=20.0)
         self.parallax = ParallaxKeyframeBuffer(max_keyframes=28)
-        self.tsdf = TsdfVoxelMap3D(voxel_m=0.055, xy_span_m=8.8)
+        self.tsdf = TsdfVoxelMap3D(voxel_m=0.050, xy_span_m=8.8)
         self.surfel_map = SurfelMap3D(max_surfels=max_surfels)
         self._ema_grid: np.ndarray | None = None
+        self._stationary_ring: deque[np.ndarray] = deque(maxlen=3)
         self._rng = np.random.default_rng(1337)
         self.latest_live_planes: list[PlanarPatch3D] = []
         self.latest_walls_3d: list[dict[str, Any]] = []
@@ -852,6 +859,7 @@ class Tof3DScanner:
         self.tsdf.reset()
         self.surfel_map.reset()
         self._ema_grid = None
+        self._stationary_ring.clear()
         self.latest_live_planes.clear()
         self.latest_walls_3d.clear()
         self.latest_tsdf_mesh = {"v": [], "i": []}
@@ -873,6 +881,15 @@ class Tof3DScanner:
 
         fill_val = float(np.median(raw_m[valid]))
         filled = np.where(valid, raw_m, fill_val).astype(np.float32)
+
+        if stationary:
+            if len(self._stationary_ring) > 0 and self._stationary_ring[-1].shape != (dim, dim):
+                self._stationary_ring.clear()
+            self._stationary_ring.append(filled)
+            if len(self._stationary_ring) >= 2:
+                filled = np.median(np.stack(list(self._stationary_ring), axis=0), axis=0).astype(np.float32)
+        else:
+            self._stationary_ring.clear()
 
         if self._ema_grid is None or self._ema_grid.shape != (dim, dim):
             self._ema_grid = filled.copy()
@@ -933,6 +950,8 @@ class Tof3DScanner:
         accel_xyz_mps2: tuple[float, float, float] | None = None,
         dt_sec: float = 0.05,
         occ_grid: dict[str, Any] | None = None,
+        extract_surfaces: bool = True,
+        force_extract: bool = False,
     ) -> dict[str, Any]:
         dim = 4 if int(tof_resolution) == 16 else 8
         if len(tof_mm) < dim * dim:
@@ -996,18 +1015,30 @@ class Tof3DScanner:
         high_blur = self.imu_fusion.accel_rejected or abs(angular_vel_radps) > 2.25
         motion_w = 0.35 if abs(angular_vel_radps) > 0.95 else 1.0
         if fuse_into_map and not high_blur:
-            open_idx = np.flatnonzero(open_flat)
-            if clean_idx.size > 0 and open_idx.size > 0:
-                all_idx = np.concatenate((clean_idx, open_idx))
-                all_d = np.concatenate((d_clean, np.zeros(open_idx.size, dtype=np.float64)))
-                all_hit = np.concatenate((np.ones(clean_idx.size, dtype=bool), np.zeros(open_idx.size, dtype=bool)))
-                all_w = np.concatenate((parallax_w * motion_w, np.ones(open_idx.size, dtype=np.float64)))
-            else:
-                all_idx = clean_idx
-                all_d = d_clean
-                all_hit = np.ones(clean_idx.size, dtype=bool)
-                all_w = parallax_w * motion_w
-            self.tsdf.integrate_rays(t_world_tof, rays_world_all[all_idx], all_d, all_hit, all_w)
+            hit_mask = d_clean <= TOF_WALL_MAX_M
+            far_open_idx = clean_idx[~hit_mask]
+            near_hit_idx = clean_idx[hit_mask]
+            near_hit_d = d_clean[hit_mask]
+            near_hit_w = parallax_w[hit_mask] * motion_w
+            open_idx = np.concatenate((np.flatnonzero(open_flat), far_open_idx)) if far_open_idx.size > 0 else np.flatnonzero(open_flat)
+            if near_hit_idx.size > 0 and open_idx.size > 0:
+                all_idx = np.concatenate((near_hit_idx, open_idx))
+                all_d = np.concatenate((near_hit_d, np.zeros(open_idx.size, dtype=np.float64)))
+                all_hit = np.concatenate((np.ones(near_hit_idx.size, dtype=bool), np.zeros(open_idx.size, dtype=bool)))
+                all_w = np.concatenate((near_hit_w, np.ones(open_idx.size, dtype=np.float64)))
+                self.tsdf.integrate_rays(t_world_tof, rays_world_all[all_idx], all_d, all_hit, all_w)
+            elif near_hit_idx.size > 0:
+                self.tsdf.integrate_rays(t_world_tof, rays_world_all[near_hit_idx], near_hit_d, np.ones(near_hit_idx.size, dtype=bool), near_hit_w)
+            elif open_idx.size > 0:
+                self.tsdf.integrate_rays(t_world_tof, rays_world_all[open_idx], np.zeros(open_idx.size, dtype=np.float64), np.zeros(open_idx.size, dtype=bool), np.ones(open_idx.size, dtype=np.float64))
+
+        if not extract_surfaces:
+            return {
+                "live_planes": [],
+                "wall_segments": [],
+                "walls_3d": self.latest_walls_3d,
+                "depth_16x16_mm": self.latest_depth_16x16_mm,
+            }
 
         min_in = 5 if dim == 4 else 9
         patches_world, _ = fit_planes_ransac_svd(
@@ -1042,7 +1073,7 @@ class Tof3DScanner:
             if fuse_into_map and not high_blur and abs(angular_vel_radps) <= 1.25:
                 self.surfel_map.fuse_patch(pw)
 
-        if self.frame_count % 4 == 0 or not self.latest_walls_3d:
+        if force_extract or (fuse_into_map and (self.frame_count % 4 == 0 or not self.latest_walls_3d)):
             self.latest_walls_3d = extract_architectural_walls(self.tsdf, occ_grid=occ_grid)
             self.latest_tsdf_mesh = self.tsdf.extract_surface_mesh()
             self.surfel_map.update_exports(self.latest_walls_3d, self.latest_tsdf_mesh)

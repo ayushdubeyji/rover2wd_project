@@ -17,12 +17,9 @@ inline void unitRay(int grid_n, int row, int col, float& ux, float& uy, float& u
   const float half_idx = 0.5f * static_cast<float>(grid_n - 1);
   const float elev = (half_idx - static_cast<float>(row)) * step;
   const float azim = (half_idx - static_cast<float>(col)) * step;
-  const float ty = tanf(azim);
-  const float tz = tanf(elev);
-  const float inv_norm = 1.0f / sqrtf(1.0f + ty * ty + tz * tz);
-  ux = inv_norm;
-  uy = ty * inv_norm;
-  uz = tz * inv_norm;
+  ux = 1.0f;
+  uy = tanf(azim);
+  uz = tanf(elev);
 }
 
 inline bool projectCell(int grid_n,

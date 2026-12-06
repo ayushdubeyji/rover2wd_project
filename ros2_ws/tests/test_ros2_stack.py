@@ -447,7 +447,7 @@ class TestTofProcessing(unittest.TestCase):
         wall_res = proj_wall.project(wall_grid, tof_resolution=ROVER2WD_TOF_CELLS_8X8)
         for _ in range(3):
             mapper.integrate_scan(0.0, 0.0, 0.0, wall_res.scan_ranges, wall_res.angle_min, wall_res.angle_increment)
-        gx_w, gy_w = mapper.world_to_grid(1.42, 0.06)
+        gx_w, gy_w = mapper.world_to_grid(1.45, 0.06)
         occ_before = mapper.get_occupancy_grid()[gy_w * mapper.width_cells + gx_w]
         _, _, occ_cnt_before = mapper.count_cell_states()
         self.assertGreaterEqual(occ_before, 65)

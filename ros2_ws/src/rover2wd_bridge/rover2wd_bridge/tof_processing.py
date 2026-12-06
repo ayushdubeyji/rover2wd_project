@@ -15,10 +15,11 @@ DEFAULT_TOF_MOUNT_Y_M = 0.000
 DEFAULT_TOF_MOUNT_Z_M = 0.155
 DEFAULT_TOF_FOV_H_DEG = 45.0
 DEFAULT_TOF_FOV_V_DEG = 45.0
-DEFAULT_MIN_Z_BASE_M = 0.035
+DEFAULT_MIN_Z_BASE_M = 0.060
 DEFAULT_MAX_Z_BASE_M = 0.450
 DEFAULT_MIN_VALID_MM = 25
 DEFAULT_MAX_VALID_MM = ROVER2WD_TOF_INVALID_MM
+DEFAULT_WALL_MAX_RANGE_M = 1.80
 
 
 @dataclass
@@ -60,8 +61,7 @@ def build_frustum_unit_rays(
         uz = math.tan(elev)
         for azim in col_azimuths:
             uy = math.tan(azim)
-            inv_norm = 1.0 / math.sqrt(1.0 + uy * uy + uz * uz)
-            unit_rays.append((inv_norm, uy * inv_norm, uz * inv_norm))
+            unit_rays.append((1.0, uy, uz))
     return unit_rays, col_azimuths
 
 
@@ -98,6 +98,7 @@ class TofFrustumProjector:
         max_z_base_m: float = DEFAULT_MAX_Z_BASE_M,
         range_min_m: float = 0.03,
         range_max_m: float = 4.00,
+        wall_max_range_m: float = DEFAULT_WALL_MAX_RANGE_M,
     ) -> None:
         self.mount_x_m = float(mount_x_m)
         self.mount_y_m = float(mount_y_m)
@@ -110,6 +111,7 @@ class TofFrustumProjector:
         self.max_z_base_m = float(max_z_base_m)
         self.range_min_m = float(range_min_m)
         self.range_max_m = float(range_max_m)
+        self.wall_max_range_m = float(wall_max_range_m)
 
         self._rays_4, self._azim_4 = build_frustum_unit_rays(4, self.fov_h_deg, self.fov_v_deg)
         self._rays_8, self._azim_8 = build_frustum_unit_rays(8, self.fov_h_deg, self.fov_v_deg)
@@ -206,7 +208,9 @@ class TofFrustumProjector:
             points_base.append((x_base, y_base, z_base))
 
             horiz_m = math.hypot(x_rot, y_rot)
-            if horiz_m >= self.range_min_m and (math.isnan(col_min_horiz_m[col]) or horiz_m < col_min_horiz_m[col]):
+            if horiz_m > self.wall_max_range_m:
+                col_has_open_ray[col] = True
+            elif horiz_m >= self.range_min_m and (math.isnan(col_min_horiz_m[col]) or horiz_m < col_min_horiz_m[col]):
                 col_min_horiz_m[col] = horiz_m
             horiz_mm = horiz_m * 1000.0
             if horiz_mm < col_clear_mm[col]:

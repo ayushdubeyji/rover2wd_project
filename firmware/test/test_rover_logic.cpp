@@ -1019,6 +1019,67 @@ void testS3OfflineWifiFailoverStateMachine() {
   printf("PASS testS3OfflineWifiFailoverStateMachine\n");
 }
 
+void testSpinningInPlaceCasterJamAndArbitrationUnlock() {
+  AutoEscape::CasterStuckMonitor mon;
+  mon.reset();
+  uint16_t cols[8] = {1150u, 1150u, 1150u, 1150u, 1150u, 1150u, 1150u, 1150u};
+  bool triggered = false;
+  bool rollback = false;
+  float ckpt_x = 0.0f, ckpt_y = 0.0f;
+  float fake_x = 0.50f, yaw = 0.0f;
+  for (uint32_t t = 100u; t <= 900u; t += 20u) {
+    yaw += 0.025f;  // spinning fast in place (>0.22 rad) despite straight forward command!
+    if (t > 100u) {
+      fake_x += 0.004f;
+    }
+    if (mon.update(t, 0.02f, true, 0.05f, 0.02f, 1.25f,
+                   1.0f, 0.0f, 0.0f, 0.0f,
+                   fake_x, 0.10f, yaw,
+                   500, 500, true, true, 0.18f, 0.004f, 0.0f,
+                   true, cols, true, 1100u, true, 1200u,
+                   rollback, ckpt_x, ckpt_y)) {
+      triggered = true;
+      break;
+    }
+  }
+  assert(mon.isSlipSuspected() || triggered);
+  assert(triggered);
+  assert(rollback);
+  assert(fabsf(ckpt_x - 0.50f) < 1e-4f);
+
+  // Planar optical-axis projection must map d=1000mm on both center and corner cells to x=1050mm (zero bowing)
+  float px_c = 0.0f, py_c = 0.0f, pz_c = 0.0f, ph_c = 0.0f;
+  float px_k = 0.0f, py_k = 0.0f, pz_k = 0.0f, ph_k = 0.0f;
+  assert(TofProjection::projectCell(8, 3, 3, 1000u, 0.0f, px_c, py_c, pz_c, ph_c));
+  assert(TofProjection::projectCell(8, 0, 0, 1000u, 0.0f, px_k, py_k, pz_k, ph_k));
+  assert(fabsf(px_c - 1050.0f) < 1.0f);
+  assert(fabsf(px_k - 1050.0f) < 1.0f);
+
+  // Dashboard sets E-STOP; S3 clear edge + mode change must immediately unlock rover functions!
+  RoverArbitration::ArbiterState arb;
+  const uint8_t mac[6] = {0x44, 0x1B, 0xF6, 0x85, 0xE0, 0x18};
+  arb.init(false, mac);
+  PcToRoverCmd pc{};
+  pc.mode = MODE_ESTOP;
+  pc.cmd_flags = CMD_FLAG_ESTOP;
+  arb.applyPcCmd(pc, 100);
+  assert(arb.cmd.estop_latched);
+
+  S3ToRoverCmd s3{};
+  s3.magic = ROVER2WD_ESPNOW_MAGIC;
+  s3.pkt_type = PKT_ESPNOW_S3_CMD;
+  s3.mode = MODE_ESTOP;
+  s3.flags = S3_FLAG_ESTOP;
+  arb.applyS3Cmd(s3, mac, 120);
+  s3.mode = MODE_MANUAL;
+  s3.flags = 0;
+  arb.applyS3Cmd(s3, mac, 150);
+  assert(!arb.cmd.estop_latched);
+  assert(arb.cmd.requested_mode == MODE_MANUAL);
+
+  printf("PASS testSpinningInPlaceCasterJamAndArbitrationUnlock\n");
+}
+
 }  // namespace
 
 int main() {
@@ -1038,6 +1099,7 @@ int main() {
   testCasterWiggleReverseAndReassessment();
   testBioNavHighSpeedScurve();
   testS3OfflineWifiFailoverStateMachine();
+  testSpinningInPlaceCasterJamAndArbitrationUnlock();
   printf("ALL_ROVER_FW_UNIT_TESTS_PASSED\n");
   return 0;
 }

@@ -109,6 +109,7 @@ bool applyProfile(bool use_4x4, bool stop_first) {
     ok &= g_imager.setRangingFrequency(15);
     g_resolution = ROVER2WD_TOF_CELLS_8X8;
   }
+  ok &= g_imager.setSharpenerPercent(20u);
   ok &= g_imager.startRanging();
   g_is_4x4 = use_4x4;
   return ok;
@@ -218,7 +219,7 @@ void tofTaskEntry(void*) {
         for (int i = 0; i < active_cells; ++i) {
           const uint8_t st = g_results.target_status[i];
           const int16_t dist = g_results.distance_mm[i];
-          const bool valid_st = (st == 5u || st == 6u || st == 9u || st == 10u || st == 12u);
+          const bool valid_st = (st == 5u || st == 9u);
           if (!valid_st || dist < 15 || dist >= static_cast<int16_t>(ROVER2WD_TOF_INVALID_MM)) {
             local_mm[i] = ROVER2WD_TOF_INVALID_MM;
           } else {

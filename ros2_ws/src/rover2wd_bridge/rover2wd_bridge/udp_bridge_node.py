@@ -211,6 +211,10 @@ class FallbackReturnHomeController:
         self._stuck_ref_ts = 0.0
         self._caster_stuck_since = 0.0
         self.caster_stuck_triggered = False
+        self._last_cmd_w = 0.0
+        self._spin_trap_anchor: tuple[float, float, float] | None = None
+        self._spin_trap_prev_xy: tuple[float, float] | None = None
+        self._spin_trap_path_m = 0.0
 
     def start(self, goal_x: float = 0.0, goal_y: float = 0.0, goal_yaw: float = 0.0) -> None:
         self.goal_x = float(goal_x)
@@ -235,6 +239,10 @@ class FallbackReturnHomeController:
         self._stuck_ref_ts = 0.0
         self._caster_stuck_since = 0.0
         self.caster_stuck_triggered = False
+        self._last_cmd_w = 0.0
+        self._spin_trap_anchor = None
+        self._spin_trap_prev_xy = None
+        self._spin_trap_path_m = 0.0
 
     def cancel(self) -> None:
         self.active = False
@@ -354,10 +362,29 @@ class FallbackReturnHomeController:
                 low_yaw = gz_eff is not None and abs(float(gz_eff)) < 0.20
                 low_vel = linear_vel_mps is not None and abs(float(linear_vel_mps)) < 0.04
                 tof_vib_stuck = valid_cols >= 2 and max_col_delta_mm < 28.0 and self._vib_ema > 0.45
-                if low_yaw and (low_vel or tof_vib_stuck):
+                uncommanded_spin = abs(self._last_cmd_w) < 0.35 and gz_eff is not None and abs(float(gz_eff)) >= 0.55
+
+                if self._spin_trap_prev_xy is not None:
+                    self._spin_trap_path_m += math.hypot(x_m - self._spin_trap_prev_xy[0], y_m - self._spin_trap_prev_xy[1])
+                self._spin_trap_prev_xy = (x_m, y_m)
+                circle_trap = False
+                if self._spin_trap_anchor is None:
+                    self._spin_trap_anchor = (x_m, y_m, now)
+                    self._spin_trap_path_m = 0.0
+                elif (now - self._spin_trap_anchor[2]) >= 2.0:
+                    net_disp = math.hypot(x_m - self._spin_trap_anchor[0], y_m - self._spin_trap_anchor[1])
+                    if self._spin_trap_path_m >= 0.22 and net_disp < 0.08:
+                        circle_trap = True
+                    else:
+                        self._spin_trap_anchor = (x_m, y_m, now)
+                        self._spin_trap_path_m = 0.0
+
+                if circle_trap:
+                    caster_tripped = True
+                elif (low_yaw and (low_vel or tof_vib_stuck)) or uncommanded_spin:
                     if self._caster_stuck_since == 0.0:
                         self._caster_stuck_since = now
-                    elif (now - self._caster_stuck_since) >= 0.65:
+                    elif (now - self._caster_stuck_since) >= 0.50:
                         caster_tripped = True
                 else:
                     self._caster_stuck_since = 0.0
@@ -386,6 +413,7 @@ class FallbackReturnHomeController:
                 active_mapper.clear_local_window(x_m, y_m, radius_m=0.45)
             self._astar_path = []
             if (now - self._phase_start_s) < 0.15:
+                self._last_cmd_w = 0.0
                 return (0.0, 0.0, False)
             if self._is_rear_clear(x_m, y_m, yaw_rad, active_mapper, rear_mm, aux_sensor_mask, cliff_mask, rear_safe_mm):
                 self.recovery_state = "BACK_UP"
@@ -403,7 +431,9 @@ class FallbackReturnHomeController:
                 self._phase_start_s = now
                 self._prev_yaw = yaw_rad
                 self._spin_accum_rad = 0.0
+                self._last_cmd_w = 0.0
                 return (0.0, 0.0, False)
+            self._last_cmd_w = 0.0
             return (-0.18, 0.0, False)
 
         if self.recovery_state == "SPIN_360":
@@ -421,18 +451,26 @@ class FallbackReturnHomeController:
                 else:
                     self._gap_target_yaw = wrap_angle_pi(yaw_rad + self._turn_dir * 1.3)
             else:
-                return (0.0, 1.85 * self._turn_dir, False)
+                w_spin = 1.85 * self._turn_dir
+                self._last_cmd_w = w_spin
+                return (0.0, w_spin, False)
 
         if self.recovery_state == "GAP_PLAN":
             target_yaw = self._gap_target_yaw if self._gap_target_yaw is not None else goal_heading
             yaw_err = wrap_angle_pi(target_yaw - yaw_rad)
             if self._gap_drive_until_s == 0.0 and abs(yaw_err) > 0.28 and (now - self._phase_start_s) < 2.2:
-                return (0.0, max(-2.0, min(2.0, 2.4 * yaw_err)), False)
+                w_gap = max(-2.0, min(2.0, 2.4 * yaw_err))
+                self._last_cmd_w = w_gap
+                return (0.0, w_gap, False)
             if self._gap_drive_until_s == 0.0:
                 self._gap_drive_until_s = now + 0.85
             if now < self._gap_drive_until_s and (proj is None or proj.min_front_mm >= estop_mm):
-                return (0.26, max(-1.2, min(1.2, 1.8 * yaw_err)), False)
+                w_go = max(-1.2, min(1.2, 1.8 * yaw_err))
+                self._last_cmd_w = w_go
+                return (0.26, w_go, False)
             self.recovery_state = "NAVIGATING"
+            self._spin_trap_anchor = (x_m, y_m, now)
+            self._spin_trap_path_m = 0.0
             self._last_progress_pose = (x_m, y_m)
             self._last_progress_ts = now
             self._front_block_hits = 0
@@ -459,21 +497,32 @@ class FallbackReturnHomeController:
             if eff_front_mm < estop_mm:
                 self._front_block_hits += 1
                 if self._is_rear_clear(x_m, y_m, yaw_rad, active_mapper, rear_mm, aux_sensor_mask, cliff_mask, rear_safe_mm):
-                    return (-0.10, 1.8 * turn_sign, False)
-                return (0.0, 2.0 * turn_sign, False)
+                    w_ev = 1.8 * turn_sign
+                    self._last_cmd_w = w_ev
+                    return (-0.10, w_ev, False)
+                w_ev = 2.0 * turn_sign
+                self._last_cmd_w = w_ev
+                return (0.0, w_ev, False)
             self._front_block_hits = 0
             if eff_front_mm < 750:
                 avoid_w = turn_sign * ((750.0 - eff_front_mm) / 750.0) * 1.8
         elif (aux_sensor_mask & AUX_SENS_US_FRONT) and int(front_us_mm) < estop_mm:
             self._front_block_hits += 1
             if self._is_rear_clear(x_m, y_m, yaw_rad, active_mapper, rear_mm, aux_sensor_mask, cliff_mask, rear_safe_mm):
-                return (-0.10, 1.8 * self._turn_dir, False)
-            return (0.0, 2.0 * self._turn_dir, False)
+                w_ev = 1.8 * self._turn_dir
+                self._last_cmd_w = w_ev
+                return (-0.10, w_ev, False)
+            w_ev = 2.0 * self._turn_dir
+            self._last_cmd_w = w_ev
+            return (0.0, w_ev, False)
 
         if abs(heading_err) > 0.85:
-            return (0.05, max(-2.2, min(2.2, 2.3 * heading_err)), False)
+            w_turn = max(-2.2, min(2.2, 2.3 * heading_err))
+            self._last_cmd_w = w_turn
+            return (0.05, w_turn, False)
         v_cmd = min(0.45, max(0.12, 0.75 * dist)) * max(0.25, math.cos(heading_err))
         w_cmd = max(-2.4, min(2.4, 2.2 * (heading_err + avoid_w)))
+        self._last_cmd_w = w_cmd
         return (v_cmd, w_cmd, False)
 
 

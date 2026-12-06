@@ -105,6 +105,8 @@ struct ArbiterState {
 
   bool pc_estop_active;
   bool s3_estop_active;
+  bool prev_pc_estop_flag;
+  bool prev_s3_estop_flag;
 
   bool seen_pc_cmd;
   uint8_t prev_pc_mode;
@@ -183,6 +185,8 @@ struct ArbiterState {
 
   void applyPcCmd(const PcToRoverCmd& in, uint32_t now_ms) {
     const bool is_estop = (in.mode == MODE_ESTOP) || ((in.cmd_flags & CMD_FLAG_ESTOP) != 0);
+    const bool pc_estop_edge = (!seen_pc_cmd || !prev_pc_estop_flag) && is_estop;
+    const bool pc_clear_edge = seen_pc_cmd && prev_pc_estop_flag && !is_estop;
     const bool pc_has_drive = (fabsf(in.linear_vel_mps) > 0.005f) ||
                               (fabsf(in.angular_vel_radps) > 0.01f) ||
                               (abs(static_cast<int>(in.throttle_permille)) > 25) ||
@@ -190,12 +194,15 @@ struct ArbiterState {
     const bool mode_edge = seen_pc_cmd && (in.mode != prev_pc_mode);
 
     if (is_estop) {
-      pc_estop_active = true;
-      forceEstop();
+      if (pc_estop_edge) {
+        pc_estop_active = true;
+        forceEstop();
+      }
     } else {
       pc_estop_active = false;
       if (cmd.estop_latched) {
-        if (!s3_estop_active && (mode_edge || pc_has_drive)) {
+        if (pc_clear_edge || mode_edge || pc_has_drive || !s3_estop_active) {
+          s3_estop_active = false;
           cmd.estop_latched = false;
         }
       }
@@ -206,6 +213,7 @@ struct ArbiterState {
         }
       }
     }
+    prev_pc_estop_flag = is_estop;
     seen_pc_cmd = true;
     prev_pc_mode = in.mode;
 
@@ -318,6 +326,8 @@ struct ArbiterState {
     }
 
     const bool is_estop = (in.mode == MODE_ESTOP) || ((in.flags & S3_FLAG_ESTOP) != 0);
+    const bool s3_estop_edge = (!seen_s3_cmd || !prev_s3_estop_flag) && is_estop;
+    const bool s3_clear_edge = seen_s3_cmd && prev_s3_estop_flag && !is_estop;
     const bool s3_has_stick = (abs(static_cast<int>(in.throttle_permille)) > 25) ||
                               (abs(static_cast<int>(in.steer_permille)) > 25) ||
                               ((in.flags & S3_FLAG_AIR_GESTURE) != 0) ||
@@ -325,22 +335,27 @@ struct ArbiterState {
     const bool mode_edge = seen_s3_cmd && (in.mode != prev_s3_mode);
 
     if (is_estop) {
-      s3_estop_active = true;
-      forceEstop();
+      if (s3_estop_edge) {
+        s3_estop_active = true;
+        forceEstop();
+      }
     } else {
       s3_estop_active = false;
       if (cmd.estop_latched) {
-        if (!pc_estop_active && (mode_edge || s3_has_stick)) {
+        if (s3_clear_edge || mode_edge || s3_has_stick || !pc_estop_active) {
+          pc_estop_active = false;
           cmd.estop_latched = false;
         }
       }
       if (!cmd.estop_latched) {
-        if (mode_edge || (!seen_s3_cmd && (mode_owner == OWNER_NONE || s3_has_stick))) {
+        if (mode_edge || s3_clear_edge || (s3_has_stick && mode_owner == OWNER_PC) ||
+            (!seen_s3_cmd && (mode_owner == OWNER_NONE || s3_has_stick))) {
           cmd.requested_mode = in.mode;
           mode_owner = OWNER_S3;
         }
       }
     }
+    prev_s3_estop_flag = is_estop;
 
     if (!cmd.estop_latched) {
       if (s3_has_stick) {
