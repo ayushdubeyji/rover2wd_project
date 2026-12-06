@@ -13,6 +13,7 @@ from scipy.spatial import cKDTree
 from shapely.geometry import LineString
 from shapely.ops import linemerge, unary_union
 from skimage.measure import marching_cubes
+from skimage.morphology import thin
 from skimage.transform import probabilistic_hough_line
 from sklearn.cluster import DBSCAN
 
@@ -261,7 +262,14 @@ class ImuHostFusion:
             ac = np.asarray(accel_xyz_mps2, dtype=np.float32)
             a_norm = float(np.linalg.norm(ac))
             gy = np.asarray(gyro_xyz_radps, dtype=np.float32)
-            if 2.0 < a_norm < 30.0 and np.all(np.isfinite(ac)) and np.all(np.isfinite(gy)):
+            is_s3_placeholder = (
+                abs(float(gy[0])) < 1e-6
+                and abs(float(gy[1])) < 1e-6
+                and abs(float(ac[0])) < 1e-6
+                and abs(float(ac[1])) < 1e-6
+                and abs(float(ac[2]) - GRAVITY_MPS2) < 1e-3
+            )
+            if (not is_s3_placeholder) and 2.0 < a_norm < 30.0 and np.all(np.isfinite(ac)) and np.all(np.isfinite(gy)):
                 use_raw = True
                 if not self._initialized:
                     q_init = euler_to_rot(math.radians(roll_deg), math.radians(pitch_deg), yaw_rad)
@@ -295,7 +303,10 @@ class ImuHostFusion:
 
         self.earth_accel_mps2.fill(0.0)
         self.accel_rejected = False
-        self.stationary_zupt = False
+        if gyro_xyz_radps is not None:
+            self.stationary_zupt = abs(float(gyro_xyz_radps[2])) < 0.08
+        else:
+            self.stationary_zupt = False
         return euler_to_rot(math.radians(roll_deg), math.radians(pitch_deg), float(yaw_rad))
 
 
@@ -447,7 +458,7 @@ class TsdfVoxelMap3D:
             np.add.at(self._w, (gz, gy, gx), dw)
         self._dirty = True
 
-    def wall_projection_with_heights(self, z_lo_m: float = 0.06, z_hi_m: float = 0.56) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    def wall_projection_with_heights(self, z_lo_m: float = 0.09, z_hi_m: float = 0.58) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         """Return (wall_score_2d [ny, nx], z_low_2d, z_high_2d) in XY plane."""
         k0 = max(0, int(math.floor((z_lo_m - self.oz) / self.voxel_m)))
         k1 = min(self.nz, int(math.ceil((z_hi_m - self.oz) / self.voxel_m)))
@@ -455,9 +466,9 @@ class TsdfVoxelMap3D:
             z0 = np.zeros((self.ny, self.nx), dtype=np.float32)
             return z0, z0, z0
         w_sub = self._w[k0:k1]
-        obs = w_sub >= 0.70
+        obs = w_sub >= 0.90
         tsdf_sub = np.divide(self._wsum[k0:k1], np.maximum(w_sub, 1e-6))
-        surf = obs & (tsdf_sub <= 0.32) & (tsdf_sub >= -0.55)
+        surf = obs & (tsdf_sub <= 0.25) & (tsdf_sub >= -0.45)
         score_2d = np.sum(np.where(surf, np.minimum(w_sub, 3.0), 0.0), axis=0)
         zs = (np.arange(k0, k1, dtype=np.float32) * self.voxel_m + self.oz)[:, None, None]
         z_masked_lo = np.where(surf, zs, 9.9)
@@ -534,7 +545,7 @@ def extract_architectural_walls(
 ) -> list[dict[str, Any]]:
     """Extract clean 2D wall polylines + measured 3D height using scikit-image Hough + OpenCV + Shapely."""
     score_2d, z_lo_2d, z_hi_2d = tsdf.wall_projection_with_heights()
-    wall_bin = (score_2d >= 1.25).astype(np.uint8)
+    wall_bin = (score_2d >= 1.50).astype(np.uint8)
 
     if occ_grid and occ_grid.get("data"):
         gw = int(occ_grid["width"])
@@ -543,7 +554,7 @@ def extract_architectural_walls(
         gox = float(occ_grid["origin"]["x"])
         goy = float(occ_grid["origin"]["y"])
         arr = np.asarray(occ_grid["data"], dtype=np.int16).reshape(gh, gw)
-        oy_occ, ox_occ = np.nonzero(arr >= 72)
+        oy_occ, ox_occ = np.nonzero(arr >= 78)
         if ox_occ.size > 0:
             wx = gox + (ox_occ + 0.5) * gres
             wy = goy + (oy_occ + 0.5) * gres
@@ -552,20 +563,26 @@ def extract_architectural_walls(
             ok = (gx >= 0) & (gx < tsdf.nx) & (gy >= 0) & (gy < tsdf.ny)
             occ_on_tsdf = np.zeros_like(wall_bin)
             occ_on_tsdf[gy[ok], gx[ok]] = 1
-            wall_bin = np.where((wall_bin > 0) | ((occ_on_tsdf > 0) & (score_2d >= 0.45)), 1, 0).astype(np.uint8)
+            wall_bin = np.where((wall_bin > 0) | ((occ_on_tsdf > 0) & (score_2d >= 1.05)), 1, 0).astype(np.uint8)
 
     if int(np.count_nonzero(wall_bin)) < 6:
         return []
 
-    edges = wall_bin > 0
+    edges = thin(wall_bin > 0)
     raw_lines = probabilistic_hough_line(
         edges,
-        threshold=5,
+        threshold=4,
         line_length=4,
         line_gap=1,
     )
     if not raw_lines:
         return []
+
+    k_mid0 = max(0, int(math.floor((0.14 - tsdf.oz) / tsdf.voxel_m)))
+    k_mid1 = min(tsdf.nz, int(math.ceil((0.36 - tsdf.oz) / tsdf.voxel_m)))
+    w_mid = np.sum(tsdf._w[k_mid0:k_mid1], axis=0)
+    tsdf_mid = np.divide(np.sum(tsdf._wsum[k_mid0:k_mid1], axis=0), np.maximum(w_mid, 1e-6))
+    carved_air_2d = (w_mid >= 1.5) & (tsdf_mid > 0.42) & (score_2d < 0.7)
 
     def _seg_support_frac(p0: np.ndarray, p1: np.ndarray) -> float:
         seg_l = float(np.linalg.norm(p1 - p0))
@@ -574,6 +591,8 @@ def extract_architectural_walls(
         pts_l = p0[None, :] * (1.0 - ts) + p1[None, :] * ts
         gxs = np.clip(np.floor((pts_l[:, 0] - tsdf.ox) / tsdf.voxel_m).astype(np.intp), 0, tsdf.nx - 1)
         gys = np.clip(np.floor((pts_l[:, 1] - tsdf.oy) / tsdf.voxel_m).astype(np.intp), 0, tsdf.ny - 1)
+        if float(np.mean(carved_air_2d[gys, gxs])) > 0.25:
+            return 0.0
         return float(np.mean(score_2d[gys, gxs] >= 0.85))
 
     raw_segs: list[tuple[np.ndarray, np.ndarray, float]] = []

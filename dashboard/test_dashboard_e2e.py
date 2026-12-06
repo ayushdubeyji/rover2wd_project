@@ -675,6 +675,49 @@ class TestDashboardEndToEnd(unittest.TestCase):
         self.assertGreater(len(pts_180), 0)
         self.assertLess(sum(p[0] for p in pts_180) / len(pts_180), -0.8)
 
+    def test_10_chassis_pitch_compensation_ekf_delta_and_hallway_aperture(self) -> None:
+        import math
+        from rover2wd_bridge.fallback_mapper import CorrelativeScanMatcher2D, FallbackOccupancyMapper, PoseEkfSE2
+        from rover2wd_bridge.tof_processing import TofFrustumProjector, build_frustum_unit_rays
+
+        # 1) Gravity-aligned floor rejection under 13.5 deg nose-down chassis pitch (+13.5 deg pitch)
+        rays, _ = build_frustum_unit_rays(8)
+        pitch_rad = math.radians(13.5)
+        cp, sp = math.cos(pitch_rad), math.sin(pitch_rad)
+        floor_mm = []
+        for ux, _uy, uz in rays:
+            wz = -ux * sp + uz * cp
+            floor_mm.append(int(round(0.155 / (-wz) * 1000.0)) if wz < -0.05 else 4000)
+        proj_level = TofFrustumProjector(tof_pitch_deg=0.0).project(floor_mm, tof_resolution=64, pitch_deg=13.5)
+        self.assertEqual(len(proj_level.points_base), 0)
+        self.assertGreater(proj_level.rejected_floor_count, 10)
+
+        # 2) EKF preserves fast 50 deg turn over delayed packets and stays unlocked after scan-match correction
+        ekf = PoseEkfSE2()
+        ekf.step(0.04, 0.0, 0.0, 0.0, imu_yaw_rad=0.0, odom_x_m=0.0, odom_y_m=0.0, odom_yaw_rad=0.0)
+        _, _, yaw_turn = ekf.step(0.25, 0.0, 0.0, 0.0, imu_yaw_rad=0.90, odom_x_m=0.0, odom_y_m=0.0, odom_yaw_rad=0.90)
+        self.assertGreater(yaw_turn, 0.75)
+
+        px_corr, py_corr, _ = ekf.update_odom_xy(0.50, 0.25, r_xy=0.005)
+        self.assertGreater(px_corr, 0.28)
+        px_after, py_after, _ = ekf.step(0.04, 0.0, 0.0, 0.0, imu_yaw_rad=0.90, odom_x_m=0.0, odom_y_m=0.0, odom_yaw_rad=0.90)
+        self.assertLess(abs(px_after - px_corr), 0.02)
+        self.assertLess(abs(py_after - py_corr), 0.02)
+
+        # 3) Aperture guard on single flat wall stops tangential sliding while correcting normal distance
+        mapper = FallbackOccupancyMapper()
+        for yw in [i * 0.04 for i in range(-20, 21)]:
+            mapper.integrate_wall_segment(1.20, yw, 1.20, yw + 0.04, weight=1.5)
+        proj = TofFrustumProjector()
+        flat_wall_scan = proj.project([1150] * 64, tof_resolution=64)
+        csm = CorrelativeScanMatcher2D(min_map_occ_cells=6, min_hit_rays=4)
+        mx, my, _myaw, matched = csm.match_scan(
+            mapper, 0.06, 0.22, 0.0, flat_wall_scan.scan_ranges, flat_wall_scan.angle_min, flat_wall_scan.angle_increment
+        )
+        if matched:
+            self.assertLess(abs(my - 0.22), 0.025)
+            self.assertLess(abs(mx), 0.06)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

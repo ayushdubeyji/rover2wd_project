@@ -534,6 +534,8 @@ class StandaloneUdpRuntime:
         self._semi_auto_permille = (0, 0)
         self._last_drive_input_ts = 0.0
         self._last_pkt_ts_ms: int | None = None
+        self._last_integ_pose: tuple[float, float, float] | None = None
+        self._stationary_skip_counter: int = 0
         self._prev_rover_spin_active = False
         self._latest_proj: TofProjectionResult | None = None
         self._scan_integrate_counter = 0
@@ -902,15 +904,18 @@ class StandaloneUdpRuntime:
                 px_aux = self.state.pose_x
                 py_aux = self.state.pose_y
                 pyaw_aux = self.state.pose_yaw
-            self.mapper.integrate_ultrasonic_pair(
-                px_aux,
-                py_aux,
-                pyaw_aux,
-                latest_aux[1],
-                latest_aux[0],
-                latest_aux[3],
-                latest_aux[4],
-            )
+                lin_aux = abs(self.state.linear_vel_mps)
+                ang_aux = abs(self.state.angular_vel_radps)
+            if lin_aux >= 0.025 or ang_aux >= 0.12 or (self._scan_integrate_counter % 10 == 0):
+                self.mapper.integrate_ultrasonic_pair(
+                    px_aux,
+                    py_aux,
+                    pyaw_aux,
+                    latest_aux[1],
+                    latest_aux[0],
+                    latest_aux[3],
+                    latest_aux[4],
+                )
 
         if latest_pkt is None:
             return
@@ -962,6 +967,8 @@ class StandaloneUdpRuntime:
             latest_pkt.quat_y,
             latest_pkt.quat_z,
         )
+        roll_deg_cur = math.degrees(roll_rad)
+        pitch_deg_cur = math.degrees(pitch_rad)
         pose_x, pose_y, pose_yaw = self.ekf.step(
             dt=dt,
             wheel_linear_vel_mps=latest_pkt.linear_vel_mps,
@@ -974,10 +981,25 @@ class StandaloneUdpRuntime:
         )
 
         active_cells = latest_pkt.active_tof_cells()
-        proj = self.projector.project(active_cells, tof_resolution=latest_pkt.tof_resolution)
+        proj = self.projector.project(
+            active_cells,
+            tof_resolution=latest_pkt.tof_resolution,
+            roll_deg=roll_deg_cur,
+            pitch_deg=pitch_deg_cur,
+        )
         self._latest_proj = proj
 
-        if (self._scan_integrate_counter & 1) == 0 and not bool(latest_pkt.status_flags & STATUS_360_SPIN_ACTIVE):
+        moved_enough = (
+            self._last_integ_pose is None
+            or math.hypot(pose_x - self._last_integ_pose[0], pose_y - self._last_integ_pose[1]) >= 0.015
+            or abs(wrap_angle_pi(pose_yaw - self._last_integ_pose[2])) >= 0.030
+            or abs(latest_pkt.linear_vel_mps) >= 0.03
+            or abs(latest_pkt.angular_vel_radps) >= 0.12
+        )
+        self._stationary_skip_counter = 0 if moved_enough else (self._stationary_skip_counter + 1)
+        allow_map_fuse = moved_enough or (self._stationary_skip_counter % 12 == 1)
+
+        if allow_map_fuse and (self._scan_integrate_counter & 1) == 0 and not bool(latest_pkt.status_flags & STATUS_360_SPIN_ACTIVE):
             with self.state.lock:
                 f_us = self.state.side_left_mm if (self.state.aux_sensor_mask & AUX_SENS_US_FRONT) else None
                 r_us = self.state.rear_mm if (self.state.aux_sensor_mask & AUX_SENS_US_REAR) else None
@@ -996,21 +1018,23 @@ class StandaloneUdpRuntime:
             )
             if matched:
                 self.ekf.update_odom_xy(mx, my, r_xy=0.020)
-                pose_x, pose_y, pose_yaw = self.ekf.update_yaw(myaw, r_yaw=0.010)
+                pose_x, pose_y, pose_yaw = self.ekf.update_yaw(myaw, r_yaw=0.0025)
 
         yaw_rad_off = math.radians(self.tof_yaw_deg)
-        self.mapper.integrate_scan(
-            pose_x_m=pose_x,
-            pose_y_m=pose_y,
-            pose_yaw_rad=pose_yaw,
-            ranges=proj.scan_ranges,
-            angle_min_rad=proj.angle_min,
-            angle_increment_rad=proj.angle_increment,
-            range_min_m=proj.range_min,
-            range_max_m=proj.range_max,
-            sensor_offset_x_m=0.050 * math.cos(yaw_rad_off),
-            sensor_offset_y_m=0.050 * math.sin(yaw_rad_off),
-        )
+        if allow_map_fuse:
+            self._last_integ_pose = (pose_x, pose_y, pose_yaw)
+            self.mapper.integrate_scan(
+                pose_x_m=pose_x,
+                pose_y_m=pose_y,
+                pose_yaw_rad=pose_yaw,
+                ranges=proj.scan_ranges,
+                angle_min_rad=proj.angle_min,
+                angle_increment_rad=proj.angle_increment,
+                range_min_m=proj.range_min,
+                range_max_m=proj.range_max,
+                sensor_offset_x_m=0.050 * math.cos(yaw_rad_off),
+                sensor_offset_y_m=0.050 * math.sin(yaw_rad_off),
+            )
         tof_pitch_cur = self.state.tuning.tof_pitch_deg
         with self.state.lock:
             occ_grid_cur = self.state.fallback_grid
@@ -1020,8 +1044,8 @@ class StandaloneUdpRuntime:
             pose_x_m=pose_x,
             pose_y_m=pose_y,
             pose_yaw_rad=pose_yaw,
-            roll_deg=math.degrees(roll_rad),
-            pitch_deg=math.degrees(pitch_rad),
+            roll_deg=roll_deg_cur,
+            pitch_deg=pitch_deg_cur,
             tof_pitch_deg=tof_pitch_cur,
             linear_vel_mps=latest_pkt.linear_vel_mps,
             angular_vel_radps=latest_pkt.angular_vel_radps,
@@ -1029,9 +1053,9 @@ class StandaloneUdpRuntime:
             accel_xyz_mps2=(latest_pkt.accel_x_mps2, latest_pkt.accel_y_mps2, latest_pkt.accel_z_mps2),
             dt_sec=dt,
             occ_grid=occ_grid_cur,
-            fuse_into_map=True,
+            fuse_into_map=allow_map_fuse,
         )
-        if self.scanner_3d.frame_count % 8 == 0:
+        if allow_map_fuse and self.scanner_3d.frame_count % 8 == 0:
             for x0, y0, x1, y1 in scan3d_res.get("wall_segments", ()):
                 self.mapper.integrate_wall_segment(x0, y0, x1, y1, weight=0.20)
 
@@ -1421,6 +1445,8 @@ class StandaloneUdpRuntime:
                 self._pending_zero_odom_pulse = 3
                 self.goal_ctrl.cancel()
             self.ekf.reset(0.0, 0.0, 0.0)
+            self._last_integ_pose = None
+            self._stationary_skip_counter = 0
             if msg.get("clear_map", False):
                 self.mapper.reset()
                 self.scan_matcher.reset()
@@ -1442,6 +1468,8 @@ class StandaloneUdpRuntime:
             self.scan_matcher.reset()
             self.scanner_3d.reset()
             self.frontier_explorer.reset()
+            self._last_integ_pose = None
+            self._stationary_skip_counter = 0
             self._auto_map_complete = False
             self._refresh_fallback_grid_state()
             with self.state.lock:
@@ -1456,6 +1484,8 @@ class StandaloneUdpRuntime:
             self.mapper.reset()
             self.scan_matcher.reset()
             self.scanner_3d.reset()
+            self._last_integ_pose = None
+            self._stationary_skip_counter = 0
             self._refresh_fallback_grid_state()
             with self.state.lock:
                 self.state.tof_yaw_deg = self.tof_yaw_deg

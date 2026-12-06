@@ -31,11 +31,11 @@ class PoseEkfSE2:
         x: float = 0.0,
         y: float = 0.0,
         yaw: float = 0.0,
-        q_xy: float = 0.002,
-        q_yaw: float = 0.004,
-        r_odom_xy: float = 0.015,
+        q_xy: float = 0.004,
+        q_yaw: float = 0.025,
+        r_odom_xy: float = 0.032,
         r_odom_yaw: float = 0.050,
-        r_imu_yaw: float = 0.006,
+        r_imu_yaw: float = 0.0005,
     ) -> None:
         self.x = float(x)
         self.y = float(y)
@@ -57,6 +57,7 @@ class PoseEkfSE2:
         self._imu_yaw_offset: float | None = None
         self._prev_imu_yaw: float | None = None
         self._prev_odom_xy: tuple[float, float] | None = None
+        self._prev_odom_yaw: float | None = None
 
     def reset(self, x: float = 0.0, y: float = 0.0, yaw: float = 0.0) -> None:
         self.x = float(x)
@@ -74,6 +75,7 @@ class PoseEkfSE2:
         self._imu_yaw_offset = None
         self._prev_imu_yaw = None
         self._prev_odom_xy = None
+        self._prev_odom_yaw = None
 
     @property
     def pose(self) -> tuple[float, float, float]:
@@ -209,14 +211,26 @@ class PoseEkfSE2:
         odom_yaw_rad: float | None = None,
     ) -> tuple[float, float, float]:
         has_odom_xy = (odom_x_m is not None) and (odom_y_m is not None)
+        d_odom_world: tuple[float, float] | None = None
         if has_odom_xy:
             ox = float(odom_x_m)
             oy = float(odom_y_m)
             if self._prev_odom_xy is not None:
-                jump = math.hypot(ox - self._prev_odom_xy[0], oy - self._prev_odom_xy[1])
+                dx_o = ox - self._prev_odom_xy[0]
+                dy_o = oy - self._prev_odom_xy[1]
+                jump = math.hypot(dx_o, dy_o)
                 if jump > 0.35 and math.hypot(ox, oy) < 0.08:
                     init_yaw = float(odom_yaw_rad) if odom_yaw_rad is not None else 0.0
                     self.reset(ox, oy, init_yaw)
+                    dx_o = 0.0
+                    dy_o = 0.0
+                if jump <= 0.35:
+                    ref_oyaw = float(self._prev_odom_yaw) if self._prev_odom_yaw is not None else (
+                        float(odom_yaw_rad) if odom_yaw_rad is not None else self.yaw
+                    )
+                    drot = wrap_angle_pi(self.yaw - ref_oyaw)
+                    cd, sd = math.cos(drot), math.sin(drot)
+                    d_odom_world = (cd * dx_o - sd * dy_o, sd * dx_o + cd * dy_o)
             elif (
                 abs(self.x) < 1e-6
                 and abs(self.y) < 1e-6
@@ -226,8 +240,11 @@ class PoseEkfSE2:
             ):
                 self.reset(ox, oy, float(odom_yaw_rad))
             self._prev_odom_xy = (ox, oy)
+            if odom_yaw_rad is not None:
+                self._prev_odom_yaw = float(odom_yaw_rad)
 
-        blended_omega = 0.25 * float(wheel_angular_vel_radps) + 0.75 * float(imu_gyro_z_radps)
+        x_pre, y_pre = self.x, self.y
+        blended_omega = 0.20 * float(wheel_angular_vel_radps) + 0.80 * float(imu_gyro_z_radps)
         self.predict(wheel_linear_vel_mps, blended_omega, dt)
 
         aligned_yaw: float | None = None
@@ -237,12 +254,6 @@ class PoseEkfSE2:
                 if self._imu_yaw_offset is None:
                     ref_yaw = float(odom_yaw_rad) if odom_yaw_rad is not None else self.yaw
                     self._imu_yaw_offset = wrap_angle_pi(raw_imu_yaw - ref_yaw)
-                elif self._prev_imu_yaw is not None:
-                    expected_d = float(imu_gyro_z_radps) * max(0.0, min(float(dt), 0.5))
-                    actual_d = wrap_angle_pi(raw_imu_yaw - self._prev_imu_yaw)
-                    step_jump = wrap_angle_pi(actual_d - expected_d)
-                    if abs(step_jump) > 0.35:
-                        self._imu_yaw_offset = wrap_angle_pi(self._imu_yaw_offset + step_jump)
                 self._prev_imu_yaw = raw_imu_yaw
                 aligned_yaw = wrap_angle_pi(raw_imu_yaw - self._imu_yaw_offset)
             else:
@@ -251,10 +262,10 @@ class PoseEkfSE2:
         elif odom_yaw_rad is not None:
             aligned_yaw = wrap_angle_pi(float(odom_yaw_rad))
 
-        if has_odom_xy:
-            self.update_odom_xy(float(odom_x_m), float(odom_y_m))
+        if d_odom_world is not None:
+            self.update_odom_xy(x_pre + d_odom_world[0], y_pre + d_odom_world[1], r_xy=self.r_odom_xy)
         if aligned_yaw is not None:
-            self.update_yaw(aligned_yaw)
+            self.update_yaw(aligned_yaw, r_yaw=self.r_imu_yaw)
         return self.pose
 
 
@@ -906,10 +917,10 @@ class CorrelativeScanMatcher2D:
 
     def __init__(
         self,
-        max_xy_Window_m: float = 0.08,
-        xy_step_m: float = 0.04,
-        max_yaw_rad: float = 0.0872665,
-        yaw_steps: int = 9,
+        max_xy_Window_m: float = 0.12,
+        xy_step_m: float = 0.03,
+        max_yaw_rad: float = 0.122173,
+        yaw_steps: int = 11,
         min_hit_rays: int = 4,
         min_map_occ_cells: int = 16,
     ) -> None:
@@ -924,8 +935,8 @@ class CorrelativeScanMatcher2D:
         self._dyaw = np.linspace(-float(max_yaw_rad), float(max_yaw_rad), ys, dtype=np.float64)
         self._zero_yaw_idx = ys // 2
 
-        self._xy_pen = 12.0 * (self._dx * self._dx + self._dy * self._dy)
-        self._yaw_pen = 10.0 * (self._dyaw * self._dyaw)
+        self._xy_pen = 8.0 * (self._dx * self._dx + self._dy * self._dy)
+        self._yaw_pen = 6.0 * (self._dyaw * self._dyaw)
 
         self.min_hit_rays = int(min_hit_rays)
         self.min_map_occ_cells = int(min_map_occ_cells)
@@ -933,11 +944,13 @@ class CorrelativeScanMatcher2D:
         self._cached_version: int = -1
         self._cached_occ_count: int = 0
         self._likelihood: np.ndarray | None = None
+        self._free_pen: np.ndarray | None = None
 
     def reset(self) -> None:
         self._cached_version = -1
         self._cached_occ_count = 0
         self._likelihood = None
+        self._free_pen = None
 
     def _ensure_likelihood_field(self, mapper: FallbackOccupancyMapper) -> bool:
         if self._cached_version != mapper._version or self._likelihood is None:
@@ -947,6 +960,7 @@ class CorrelativeScanMatcher2D:
             if self._cached_occ_count < self.min_map_occ_cells:
                 self._cached_version = mapper._version
                 self._likelihood = None
+                self._free_pen = None
                 return False
 
             norm_occ = np.clip(lo, 0.0, mapper.log_odds_max) / max(1.0, mapper.log_odds_max)
@@ -954,6 +968,7 @@ class CorrelativeScanMatcher2D:
             by = 0.25 * pad[:-2, :] + 0.50 * pad[1:-1, :] + 0.25 * pad[2:, :]
             bxy = 0.25 * by[:, :-2] + 0.50 * by[:, 1:-1] + 0.25 * by[:, 2:]
             self._likelihood = np.maximum(norm_occ, 0.85 * bxy).astype(np.float32, copy=False)
+            self._free_pen = np.where(lo < -0.75, np.clip((-lo - 0.5) / 3.5, 0.0, 0.45), 0.0).astype(np.float32, copy=False)
             self._cached_version = mapper._version
         return self._likelihood is not None and self._cached_occ_count >= self.min_map_occ_cells
 
@@ -1028,7 +1043,8 @@ class CorrelativeScanMatcher2D:
         gy_safe = np.clip(gy, 0, h - 1)
 
         vals = np.where(inb, self._likelihood[gy_safe, gx_safe], 0.0)
-        raw_scores = np.sum(vals * w[None, None, :], axis=2)  # (A, T)
+        pen_f = np.where(inb, self._free_pen[gy_safe, gx_safe], 0.0) if self._free_pen is not None else 0.0
+        raw_scores = np.sum((vals - pen_f) * w[None, None, :], axis=2)  # (A, T)
         reg_scores = raw_scores - self._yaw_pen[:, None] - self._xy_pen[None, :]
 
         zero_score = float(reg_scores[self._zero_yaw_idx, self._zero_xy_idx])
@@ -1037,12 +1053,25 @@ class CorrelativeScanMatcher2D:
         best_score = float(reg_scores[a_idx, t_idx])
         best_raw = float(raw_scores[a_idx, t_idx])
 
-        if best_raw < 0.35 or (best_score - zero_score) < 0.035:
+        if best_raw < 0.30 or (best_score - zero_score) < 0.025:
             return (prior_x_m, prior_y_m, prior_yaw_rad, False)
 
+        corr_x = float(self._dx[t_idx])
+        corr_y = float(self._dy[t_idx])
+        # Covariance / aperture guard: on single flat hallways without corners, constrain shift along wall normal only
+        pts_w = np.column_stack((rx[a_idx], ry[a_idx]))
+        if pts_w.shape[0] >= 4:
+            centered = pts_w - np.mean(pts_w, axis=0)
+            eigvals, eigvecs = np.linalg.eigh((centered.T @ centered) / max(1, pts_w.shape[0]))
+            if eigvals[1] > 1e-5 and (eigvals[0] / eigvals[1]) < 0.04:
+                normal_v = eigvecs[:, 0]
+                proj_n = corr_x * float(normal_v[0]) + corr_y * float(normal_v[1])
+                corr_x = proj_n * float(normal_v[0])
+                corr_y = proj_n * float(normal_v[1])
+
         return (
-            float(prior_x_m + self._dx[t_idx]),
-            float(prior_y_m + self._dy[t_idx]),
+            float(prior_x_m + corr_x),
+            float(prior_y_m + corr_y),
             wrap_angle_pi(float(prior_yaw_rad + self._dyaw[a_idx])),
             True,
         )

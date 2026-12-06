@@ -65,6 +65,25 @@ def build_frustum_unit_rays(
     return unit_rays, col_azimuths
 
 
+def _att_rot(roll_rad: float, pitch_rad: float, yaw_rad: float) -> tuple[tuple[float, float, float], tuple[float, float, float], tuple[float, float, float]]:
+    cr, sr = math.cos(roll_rad), math.sin(roll_rad)
+    cp, sp = math.cos(pitch_rad), math.sin(pitch_rad)
+    cy, sy = math.cos(yaw_rad), math.sin(yaw_rad)
+    return (
+        (cy * cp, cy * sp * sr - sy * cr, cy * sp * cr + sy * sr),
+        (sy * cp, sy * sp * sr + cy * cr, sy * sp * cr - cy * sr),
+        (-sp, cp * sr, cp * cr),
+    )
+
+
+def _rot_vec(m: tuple[tuple[float, float, float], tuple[float, float, float], tuple[float, float, float]], x: float, y: float, z: float) -> tuple[float, float, float]:
+    return (
+        m[0][0] * x + m[0][1] * y + m[0][2] * z,
+        m[1][0] * x + m[1][1] * y + m[1][2] * z,
+        m[2][0] * x + m[2][1] * y + m[2][2] * z,
+    )
+
+
 class TofFrustumProjector:
     def __init__(
         self,
@@ -106,6 +125,8 @@ class TofFrustumProjector:
         tof_mm: Sequence[float],
         tof_resolution: int | None = None,
         tof_pitch_deg: float | None = None,
+        roll_deg: float = 0.0,
+        pitch_deg: float = 0.0,
     ) -> TofProjectionResult:
         if tof_resolution is None:
             tof_resolution = ROVER2WD_TOF_CELLS_4X4 if len(tof_mm) == ROVER2WD_TOF_CELLS_4X4 else ROVER2WD_TOF_CELLS_8X8
@@ -125,11 +146,16 @@ class TofFrustumProjector:
             raise ValueError(f"Expected at least {cell_count} ToF cells, got {len(tof_mm)}")
 
         pitch_rad = math.radians(self.tof_pitch_deg if tof_pitch_deg is None else tof_pitch_deg)
-        cos_p = math.cos(pitch_rad)
-        sin_p = math.sin(pitch_rad)
         yaw_rad = math.radians(self.mount_yaw_deg)
+        body_roll_rad = math.radians(float(roll_deg))
+        body_pitch_rad = math.radians(float(pitch_deg))
+        r_body = _att_rot(body_roll_rad, body_pitch_rad, 0.0)
+        r_mount = _att_rot(0.0, pitch_rad, yaw_rad)
         cos_y = math.cos(yaw_rad)
         sin_y = math.sin(yaw_rad)
+        mx_b = self.mount_x_m * cos_y - self.mount_y_m * sin_y
+        my_b = self.mount_x_m * sin_y + self.mount_y_m * cos_y
+        mx_w, my_w, mz_w = _rot_vec(r_body, mx_b, my_b, self.mount_z_m)
 
         points_tof: list[tuple[float, float, float]] = []
         points_base: list[tuple[float, float, float]] = []
@@ -147,12 +173,12 @@ class TofFrustumProjector:
                 continue
 
             ux, uy, uz = rays[idx]
+            rx_m, ry_m, rz_m = _rot_vec(r_mount, ux, uy, uz)
+            wx_u, wy_u, wz_u = _rot_vec(r_body, rx_m, ry_m, rz_m)
             if d_mm >= DEFAULT_MAX_VALID_MM:
-                bx = ux * cos_p + uz * sin_p
-                bz = -ux * sin_p + uz * cos_p
-                z_probe = self.mount_z_m + 1.2 * bz
-                z_far = self.mount_z_m + 2.5 * bz
-                if bx > 0.1 and self.min_z_base_m <= z_probe <= self.max_z_base_m and z_far >= 0.0:
+                z_probe = mz_w + 1.2 * wz_u
+                z_far = mz_w + 2.5 * wz_u
+                if self.min_z_base_m <= z_probe <= self.max_z_base_m and z_far >= 0.0:
                     col_has_open_ray[col] = True
                 continue
 
@@ -161,15 +187,13 @@ class TofFrustumProjector:
             y_tof = dist_m * uy
             z_tof = dist_m * uz
 
-            x_rot = x_tof * cos_p + z_tof * sin_p
-            y_rot = y_tof
-            z_rot = -x_tof * sin_p + z_tof * cos_p
+            x_rot = dist_m * wx_u
+            y_rot = dist_m * wy_u
+            z_rot = dist_m * wz_u
 
-            x_b = x_rot * cos_y - y_rot * sin_y
-            y_b = x_rot * sin_y + y_rot * cos_y
-            x_base = self.mount_x_m * cos_y - self.mount_y_m * sin_y + x_b
-            y_base = self.mount_x_m * sin_y + self.mount_y_m * cos_y + y_b
-            z_base = self.mount_z_m + z_rot
+            x_base = mx_w + x_rot
+            y_base = my_w + y_rot
+            z_base = mz_w + z_rot
 
             if z_base < self.min_z_base_m:
                 rejected_floor += 1
