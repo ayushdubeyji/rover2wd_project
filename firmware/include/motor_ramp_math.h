@@ -62,7 +62,7 @@ inline float rampChannel(float current,
     return current + ((diff > 0.0f) ? decel_step : -decel_step);
   }
   const float accel_sec = fmaxf(0.05f, accel_ramp_ms * 0.001f);
-  const float torque_scale = (fabsf(current) >= 650.0f) ? 0.65f : 1.0f;
+  const float torque_scale = (fabsf(current) >= 560.0f) ? 0.50f : 1.0f;
   const float max_step = (max_cap / accel_sec) * dt * torque_scale;
   const float diff = eff_target - current;
   if (fabsf(diff) <= max_step) {
@@ -143,6 +143,19 @@ struct DualRampState {
       stagger_armed = false;
     }
     right = rampChannel(right, eff_target_right, eff_cap, dt_sec, now_ms, right_hold_until_ms, accel_ms);
+
+    const float sum_abs = fabsf(left) + fabsf(right);
+    float dual_budget = eff_cap * ((brownout_level > 0u) ? 1.45f : 1.86f);
+    if (wheel_speed_mps >= 0.0f) {
+      const float bemf_frac = clampFloat(fabsf(wheel_speed_mps) / 0.50f, 0.0f, 1.0f);
+      const float stall_dual = (brownout_level > 0u) ? 960.0f : 1140.0f;
+      dual_budget = fminf(dual_budget, stall_dual + 560.0f * bemf_frac);
+    }
+    if (sum_abs > dual_budget && sum_abs > 1.0f) {
+      const float k = dual_budget / sum_abs;
+      left *= k;
+      right *= k;
+    }
   }
 };
 

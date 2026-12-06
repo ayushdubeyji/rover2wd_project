@@ -374,7 +374,8 @@ void core1TaskEntry(void*) {
     if (tof_dropouts != last_tof_dropouts) {
       last_tof_dropouts = tof_dropouts;
       last_tof_sag_ms = now_ms;
-      if (abs(applied_left_permille) >= 480 || abs(applied_right_permille) >= 480) {
+      if (abs(applied_left_permille) >= 420 || abs(applied_right_permille) >= 420 ||
+          (abs(applied_left_permille) + abs(applied_right_permille)) >= 760) {
         RoverState::raiseBrownoutLevel(3u);
         Serial.printf("[TOF] Sag under throttle (L=%d R=%d) -> brownout_lvl=%u\n",
                       applied_left_permille, applied_right_permille, RoverState::getBrownoutLevel());

@@ -52,6 +52,8 @@ typedef enum : uint8_t {
 
 // Optional feature flags packed in S3ToRoverCmd.reserved
 #define S3_RESV_REAR_GUARD_OFF   (1u << 0)
+#define S3_RESV_MODE_EXPLICIT    (1u << 1)
+#define S3_RESV_PWM_EXPLICIT     (1u << 2)
 
 // Command bitflags (PcToRoverCmd.cmd_flags)
 #define CMD_FLAG_ESTOP           (1u << 0)
@@ -60,6 +62,7 @@ typedef enum : uint8_t {
 #define CMD_FLAG_RECALIB_IMU     (1u << 3)
 #define CMD_FLAG_USE_MAG         (1u << 4)
 #define CMD_FLAG_I2C_1MHZ        (1u << 5)
+#define CMD_FLAG_EXPLICIT_MODE   (1u << 6)
 
 // Tuning bitflags (PcToRoverTuning.flags)
 #define TUNE_FLAG_USE_MAG        (1u << 0)

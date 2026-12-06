@@ -884,6 +884,82 @@ class TestDashboardEndToEnd(unittest.TestCase):
             my_w = 0.5 * (float(wall["y0"]) + float(wall["y1"]))
             self.assertGreater(max(abs(mx_w), abs(my_w)), 0.82)
 
+    def test_12_bidirectional_option_sync_and_streamlined_map_ui(self) -> None:
+        sys.path.insert(0, str(DASHBOARD_DIR))
+        import server
+        from rover2wd_bridge.protocol_codec import (
+            CMD_FLAG_EXPLICIT_MODE,
+            MODE_AUTO_MAP,
+            MODE_HIGH_SPEED_SCURVE,
+            MODE_MANUAL,
+            PcToRoverCmd,
+            RoverToPcTelemetry,
+        )
+
+        class _FakeSerial:
+            def __init__(self) -> None:
+                self._buf = bytearray()
+                self.tx_writes: list[bytes] = []
+
+            def push(self, data: bytes) -> None:
+                self._buf.extend(data)
+
+            @property
+            def in_waiting(self) -> int:
+                return len(self._buf)
+
+            def read(self, n: int) -> bytes:
+                out = bytes(self._buf[:n])
+                del self._buf[:n]
+                return out
+
+            def write(self, data: bytes) -> int:
+                self.tx_writes.append(bytes(data))
+                return len(data)
+
+            def close(self) -> None:
+                pass
+
+        fake = _FakeSerial()
+        st = server.SharedDashboardState("serial_live", "rover2wd.local", serial_port="COM_FAKE")
+        rt = server.StandaloneUdpRuntime(st, "127.0.0.1", cmd_port=0, telem_port=0, enable_sim=False, auto_serial=False)
+        rt.enable_serial = True
+        rt._serial_conn = fake
+
+        # 1) Dashboard explicitly sets SCURVE -> sends CMD_FLAG_EXPLICIT_MODE burst
+        ok, _ = rt.handle_command("set_mode", {"mode": MODE_HIGH_SPEED_SCURVE})
+        self.assertTrue(ok)
+        self.assertGreater(len(fake.tx_writes), 0)
+        cmd_pkt = PcToRoverCmd.unpack(fake.tx_writes[-1])
+        self.assertEqual(cmd_pkt.mode, MODE_HIGH_SPEED_SCURVE)
+        self.assertTrue(bool(cmd_pkt.cmd_flags & CMD_FLAG_EXPLICIT_MODE))
+
+        # Flush burst and settle rover echo to SCURVE
+        for _ in range(3):
+            rt.transmit_tick()
+        fake.push(RoverToPcTelemetry(seq=20, timestamp_ms=2000, mode=MODE_HIGH_SPEED_SCURVE).pack())
+        rt.poll_rx()
+        self.assertEqual(rt._desired_mode, MODE_HIGH_SPEED_SCURVE)
+
+        # 2) Even soon after (e.g. 0.35s), S3 switching to AUTO_MAP must sync cleanly to Dashboard
+        rt._explicit_mode_ts = server.time.monotonic() - 0.35
+        fake.push(RoverToPcTelemetry(seq=21, timestamp_ms=2100, mode=MODE_AUTO_MAP).pack())
+        rt.poll_rx()
+        self.assertEqual(rt._desired_mode, MODE_AUTO_MAP)
+        self.assertEqual(st.mode, MODE_AUTO_MAP)
+
+        # 3) Streamlined map toolbar & viewport bars present cleanly in index.html
+        html = (DASHBOARD_DIR / "static" / "index.html").read_text(encoding="utf-8")
+        for token in (
+            "unified-map-bar",
+            "viewport-bar",
+            "follow2dBtn",
+            "zoomInMapBtn",
+            "zoomOutMapBtn",
+            "reset3dCamBtn",
+        ):
+            self.assertIn(token, html)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

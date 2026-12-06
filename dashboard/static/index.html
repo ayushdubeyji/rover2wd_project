@@ -6,7 +6,7 @@
   <meta name="color-scheme" content="dark">
   <title>Aether ROS2 Unified Fleet Control Station</title>
   <link rel="icon" type="image/svg+xml" href="/static/rover_icon.svg">
-  <link rel="stylesheet" href="/static/styles.css?v=20261206_6">
+  <link rel="stylesheet" href="/static/styles.css?v=20261206_7">
   <script src="/static/js/three.min.js"></script>
   <script src="/static/js/meshopt_decoder.js"></script>
   <script src="/static/js/GLTFLoader.js"></script>
@@ -98,53 +98,75 @@
 
       <main class="workspace drawer-collapsed" id="workspaceGrid">
         <section class="panel map-panel" aria-label="Live 3D Digital Twin and 2D Occupancy Map">
+          <div class="unified-map-bar">
+            <div class="map-bar-group">
+              <span class="map-bar-label">MISSION</span>
+              <button type="button" id="scan360Btn" class="action-btn accent">360° Scan</button>
+              <button type="button" id="returnHomeBtn" class="action-btn">Home</button>
+              <button type="button" id="zeroOdomBtn" class="ghost-btn" title="Zero Odometry &amp; Trail">Zero</button>
+              <button type="button" id="clearMapBtn" class="ghost-btn" title="Clear Persistent 2D &amp; 3D Map Memory">Clear</button>
+            </div>
+            <div class="map-bar-group">
+              <span class="map-bar-label">SENSOR &amp; MAP</span>
+              <label class="inline-select-label" for="mapSourceSelect">
+                Src:
+                <select id="mapSourceSelect">
+                  <option value="fallback">Bresenham + KF SLAM</option>
+                  <option value="slam">slam_toolbox (/map)</option>
+                </select>
+              </label>
+              <button type="button" id="btnTwinTofFlip" class="twin-cam-btn" title="Flip ToF Orientation 180° on 2D &amp; 3D Maps">ToF 180°</button>
+              <a href="/api/export_3d?fmt=glb" download="rover2wd_room_3d.glb" class="twin-cam-btn" style="text-decoration:none">Export GLB</a>
+            </div>
+          </div>
+
           <div class="visual-dual-grid">
             <div class="twin-2wd-box">
               <div class="panel-header">
-                <h2>2WD 3D Digital Twin &amp; 64-Ray ToF</h2>
+                <h2>3D Digital Twin &amp; 64-Ray ToF</h2>
                 <span id="twin2wdStatus" class="pill pill-neutral">LOADING GLB...</span>
               </div>
               <div id="twin2wdCanvas"></div>
-              <div class="twin-cam-bar">
-                <button type="button" class="twin-cam-btn active" data-twin2wd-cam="follow">World Follow</button>
-                <button type="button" class="twin-cam-btn" data-twin2wd-cam="orbit">Orbit</button>
-                <button type="button" class="twin-cam-btn" data-twin2wd-cam="top">Top-Down</button>
-                <button type="button" class="twin-cam-btn" data-twin2wd-cam="fpv">Front FPV</button>
-                <button type="button" id="btnTwinFlatSq" class="twin-cam-btn active" title="TSDF + Hough + Shapely Architectural 3D Walls">Walls 3D</button>
-                <button type="button" id="btnTwinSurfel" class="twin-cam-btn active" title="Marching-Cubes 3D TSDF Surface Mesh">3D Surface</button>
-                <button type="button" id="btnTwinDepthMesh" class="twin-cam-btn active" title="32x32 Jump-Culled Live ToF Surface">Live Depth</button>
-                <button type="button" id="btnTwinTofFlip" class="twin-cam-btn" title="Flip ToF Direction 180°">ToF 180°</button>
-                <a href="/api/export_3d?fmt=glb" download="rover2wd_room_3d.glb" class="twin-cam-btn" style="text-decoration:none">Export GLB</a>
+              <div class="viewport-bar">
+                <div class="vp-seg-group" role="group" aria-label="3D Camera View">
+                  <button type="button" class="twin-cam-btn active" data-twin2wd-cam="follow">Follow</button>
+                  <button type="button" class="twin-cam-btn" data-twin2wd-cam="orbit">Orbit</button>
+                  <button type="button" class="twin-cam-btn" data-twin2wd-cam="top">Top</button>
+                  <button type="button" class="twin-cam-btn" data-twin2wd-cam="fpv">FPV</button>
+                  <button type="button" id="reset3dCamBtn" class="twin-cam-btn" title="Reset 3D Camera">Reset</button>
+                </div>
+                <div class="vp-seg-group" role="group" aria-label="3D Map Layers">
+                  <button type="button" id="btnTwinFlatSq" class="twin-cam-btn active" title="TSDF + Hough + Shapely Architectural 3D Walls">Walls</button>
+                  <button type="button" id="btnTwinSurfel" class="twin-cam-btn active" title="Marching-Cubes 3D TSDF Surface Mesh">TSDF</button>
+                  <button type="button" id="btnTwinDepthMesh" class="twin-cam-btn active" title="32x32 Jump-Culled Live ToF Surface">Depth</button>
+                </div>
               </div>
             </div>
 
-            <div>
+            <div class="map-2d-box">
               <div class="panel-header">
                 <div class="panel-title-wrap">
-                  <h2>Live 2D Arena Map</h2>
+                  <h2>2D Arena Map</h2>
                   <span id="poseHud" class="mono-readout">X: 0.00m | Y: 0.00m | Yaw: 0.0°</span>
-                </div>
-                <div class="map-toolbar">
-                  <label class="inline-select-label" for="mapSourceSelect">
-                    Map:
-                    <select id="mapSourceSelect">
-                      <option value="fallback">Fallback (Bresenham)</option>
-                      <option value="slam">slam_toolbox (/map)</option>
-                    </select>
-                  </label>
-                  <button type="button" id="scan360Btn" class="action-btn accent">360° Scan</button>
-                  <button type="button" id="returnHomeBtn" class="action-btn">Home</button>
-                  <button type="button" id="zeroOdomBtn" class="ghost-btn" title="Zero Odometry &amp; Trail">Zero</button>
-                  <button type="button" id="clearMapBtn" class="ghost-btn" title="Clear Persistent 2D Map Memory">Clear</button>
-                  <button type="button" id="recenterMapBtn" class="ghost-btn" title="Reset Pan &amp; Zoom">Center</button>
                 </div>
               </div>
               <div class="canvas-shell">
                 <canvas id="mapCanvas" width="640" height="440"></canvas>
                 <div class="map-overlay-bottom">
-                  <span id="mapStatsText" class="mono-subtle">Grid: 200x200 @ 4cm | Click map to send Nav Goal</span>
+                  <span id="mapStatsText" class="mono-subtle">Click: Nav Goal · Drag: Pan · Scroll: Zoom</span>
                   <span id="recoveryStateBadge" class="pill pill-hidden">REC: IDLE</span>
                   <span id="navGoalBadge" class="pill pill-hidden">GOAL: --</span>
+                </div>
+              </div>
+              <div class="viewport-bar">
+                <div class="vp-seg-group" role="group" aria-label="2D View Controls">
+                  <button type="button" id="follow2dBtn" class="twin-cam-btn active" title="Auto-Center 2D Map on Rover">Follow</button>
+                  <button type="button" id="recenterMapBtn" class="twin-cam-btn" title="Reset 2D Pan &amp; Zoom">Reset</button>
+                </div>
+                <div class="vp-seg-group" role="group" aria-label="2D Zoom Controls">
+                  <button type="button" id="zoomOutMapBtn" class="twin-cam-btn" title="Zoom Out">−</button>
+                  <span id="zoomLevelBadge" class="mono-subtle zoom-readout">1.0×</span>
+                  <button type="button" id="zoomInMapBtn" class="twin-cam-btn" title="Zoom In">+</button>
                 </div>
               </div>
             </div>
@@ -769,8 +791,8 @@
         <img id="fpv-stream-img" alt="Fullscreen FPV Stream" style="width: 100%; height: 100%; object-fit: contain; display: block;" onerror="if(window.handlePiCamError)handlePiCamError(this)">
     </div>
 
-  <script src="/static/fleet_config.js?v=20261206_6"></script>
-  <script src="/static/app.js?v=20261206_6"></script>
-  <script src="/static/rover2wd_twin.js?v=20261206_6"></script>
+  <script src="/static/fleet_config.js?v=20261206_7"></script>
+  <script src="/static/app.js?v=20261206_7"></script>
+  <script src="/static/rover2wd_twin.js?v=20261206_7"></script>
 </body>
 </html>

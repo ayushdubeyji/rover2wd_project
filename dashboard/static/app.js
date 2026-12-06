@@ -15,6 +15,8 @@
     viewScalePxPerM: 68,
     panOffsetXM: 0.0,
     panOffsetYM: 0.0,
+    followRover2d: true,
+    suppressNextMapClickUntil: 0,
     keysDown: new Set(),
     joyActive: false,
     joyNormX: 0.0,
@@ -45,7 +47,11 @@
     returnHomeBtn: document.getElementById("returnHomeBtn"),
     zeroOdomBtn: document.getElementById("zeroOdomBtn"),
     clearMapBtn: document.getElementById("clearMapBtn"),
+    follow2dBtn: document.getElementById("follow2dBtn"),
     recenterMapBtn: document.getElementById("recenterMapBtn"),
+    zoomInMapBtn: document.getElementById("zoomInMapBtn"),
+    zoomOutMapBtn: document.getElementById("zoomOutMapBtn"),
+    zoomLevelBadge: document.getElementById("zoomLevelBadge"),
     mapCanvas: document.getElementById("mapCanvas"),
     mapStatsText: document.getElementById("mapStatsText"),
     recoveryStateBadge: document.getElementById("recoveryStateBadge"),
@@ -476,6 +482,10 @@
   }
 
   function renderMapFrame() {
+    if (state.followRover2d && state.telemetry && state.telemetry.pose) {
+      state.panOffsetXM = Number(state.telemetry.pose.x || 0);
+      state.panOffsetYM = Number(state.telemetry.pose.y || 0);
+    }
     const canvas = els.mapCanvas;
     const dpr = window.devicePixelRatio || 1;
     const rect = canvas.getBoundingClientRect();
@@ -912,12 +922,48 @@
       });
     }
 
+    function syncZoomBadge() {
+      if (els.zoomLevelBadge) {
+        els.zoomLevelBadge.textContent = `${(state.viewScalePxPerM / 68).toFixed(1)}×`;
+      }
+      if (els.follow2dBtn) {
+        els.follow2dBtn.classList.toggle("active", state.followRover2d);
+      }
+    }
+    syncZoomBadge();
+
+    if (els.follow2dBtn) {
+      els.follow2dBtn.addEventListener("click", () => {
+        state.followRover2d = !state.followRover2d;
+        syncZoomBadge();
+        els.follow2dBtn.blur();
+      });
+    }
+
     els.recenterMapBtn.addEventListener("click", () => {
-      state.panOffsetXM = 0.0;
-      state.panOffsetYM = 0.0;
+      state.followRover2d = true;
+      state.panOffsetXM = (state.telemetry && state.telemetry.pose) ? Number(state.telemetry.pose.x || 0) : 0.0;
+      state.panOffsetYM = (state.telemetry && state.telemetry.pose) ? Number(state.telemetry.pose.y || 0) : 0.0;
       state.viewScalePxPerM = 68;
+      syncZoomBadge();
       els.recenterMapBtn.blur();
     });
+
+    if (els.zoomInMapBtn) {
+      els.zoomInMapBtn.addEventListener("click", () => {
+        state.viewScalePxPerM = Math.max(28, Math.min(220, state.viewScalePxPerM * 1.25));
+        syncZoomBadge();
+        els.zoomInMapBtn.blur();
+      });
+    }
+
+    if (els.zoomOutMapBtn) {
+      els.zoomOutMapBtn.addEventListener("click", () => {
+        state.viewScalePxPerM = Math.max(28, Math.min(220, state.viewScalePxPerM * 0.80));
+        syncZoomBadge();
+        els.zoomOutMapBtn.blur();
+      });
+    }
 
     els.drawerToggleBtn.addEventListener("click", () => {
       const collapsed = els.workspaceGrid.classList.toggle("drawer-collapsed");
@@ -1030,7 +1076,57 @@
       ctrl.addEventListener("change", () => ctrl.blur());
     }
 
+    let panPointerId = null;
+    let panStartClientX = 0;
+    let panStartClientY = 0;
+    let panStartWorldX = 0;
+    let panStartWorldY = 0;
+    let panMoved = false;
+
+    els.mapCanvas.addEventListener("pointerdown", (e) => {
+      if (e.button !== 0) return;
+      panPointerId = e.pointerId;
+      panStartClientX = e.clientX;
+      panStartClientY = e.clientY;
+      panStartWorldX = state.panOffsetXM;
+      panStartWorldY = state.panOffsetYM;
+      panMoved = false;
+      try {
+        els.mapCanvas.setPointerCapture(e.pointerId);
+      } catch (_) {}
+    });
+
+    els.mapCanvas.addEventListener("pointermove", (e) => {
+      if (panPointerId !== e.pointerId) return;
+      const dx = e.clientX - panStartClientX;
+      const dy = e.clientY - panStartClientY;
+      if (!panMoved && Math.hypot(dx, dy) > 5) {
+        panMoved = true;
+        state.followRover2d = false;
+        syncZoomBadge();
+      }
+      if (panMoved) {
+        state.panOffsetXM = panStartWorldX - dx / state.viewScalePxPerM;
+        state.panOffsetYM = panStartWorldY + dy / state.viewScalePxPerM;
+      }
+    });
+
+    function finishPan(e) {
+      if (panPointerId !== e.pointerId) return;
+      if (panMoved) {
+        state.suppressNextMapClickUntil = Date.now() + 200;
+      }
+      panPointerId = null;
+      panMoved = false;
+      try {
+        els.mapCanvas.releasePointerCapture(e.pointerId);
+      } catch (_) {}
+    }
+    els.mapCanvas.addEventListener("pointerup", finishPan);
+    els.mapCanvas.addEventListener("pointercancel", finishPan);
+
     els.mapCanvas.addEventListener("click", (e) => {
+      if (Date.now() < state.suppressNextMapClickUntil) return;
       const rect = els.mapCanvas.getBoundingClientRect();
       const [wx, wy] = canvasToWorld(e.clientX - rect.left, e.clientY - rect.top, rect.width, rect.height);
       sendWs({ cmd: "nav_goal", x: Number(wx.toFixed(3)), y: Number(wy.toFixed(3)) });
@@ -1042,6 +1138,7 @@
         e.preventDefault();
         const factor = e.deltaY < 0 ? 1.12 : 0.89;
         state.viewScalePxPerM = Math.max(28, Math.min(220, state.viewScalePxPerM * factor));
+        syncZoomBadge();
       },
       { passive: false }
     );

@@ -487,26 +487,38 @@
   const attEuler = new THREE.Euler(0, 0, 0, "YXZ");
   let worldFollowPos = true;
 
+  function applyCamPreset(preset) {
+    camPreset = preset || "follow";
+    worldFollowPos = camPreset === "follow" || camPreset === "top" || camPreset === "fpv";
+    document.querySelectorAll("[data-twin2wd-cam]").forEach((b) => b.classList.toggle("active", b.dataset.twin2wdCam === camPreset));
+    if (camPreset === "orbit") {
+      camera.position.set(0.55, 0.50, 0.62);
+      if (controls) controls.target.set(0, 0.08, 0);
+    } else if (camPreset === "follow") {
+      camera.position.set(roverRoot.position.x + 0.52, 0.44, roverRoot.position.z + 0.56);
+      if (controls) controls.target.set(roverRoot.position.x, 0.08, roverRoot.position.z);
+    } else if (camPreset === "top") {
+      camera.position.set(roverRoot.position.x, 1.85, roverRoot.position.z + 0.02);
+      if (controls) controls.target.set(roverRoot.position.x, 0.08, roverRoot.position.z);
+    } else if (camPreset === "fpv") {
+      camera.position.set(roverRoot.position.x, 0.28, roverRoot.position.z + 0.36);
+    }
+  }
+
   document.querySelectorAll("[data-twin2wd-cam]").forEach((btn) => {
     btn.addEventListener("click", () => {
-      camPreset = btn.dataset.twin2wdCam;
-      worldFollowPos = camPreset === "follow" || camPreset === "top" || camPreset === "fpv";
-      document.querySelectorAll("[data-twin2wd-cam]").forEach((b) => b.classList.toggle("active", b === btn));
-      if (camPreset === "orbit") {
-        camera.position.set(0.55, 0.50, 0.62);
-        if (controls) controls.target.set(0, 0.08, 0);
-      } else if (camPreset === "follow") {
-        camera.position.set(roverRoot.position.x + 0.52, 0.44, roverRoot.position.z + 0.56);
-        if (controls) controls.target.set(roverRoot.position.x, 0.08, roverRoot.position.z);
-      } else if (camPreset === "top") {
-        camera.position.set(roverRoot.position.x, 1.85, roverRoot.position.z + 0.02);
-        if (controls) controls.target.set(roverRoot.position.x, 0.08, roverRoot.position.z);
-      } else if (camPreset === "fpv") {
-        camera.position.set(roverRoot.position.x, 0.28, roverRoot.position.z + 0.36);
-      }
+      applyCamPreset(btn.dataset.twin2wdCam);
       btn.blur();
     });
   });
+
+  const reset3dBtn = document.getElementById("reset3dCamBtn");
+  if (reset3dBtn) {
+    reset3dBtn.addEventListener("click", () => {
+      applyCamPreset(camPreset);
+      reset3dBtn.blur();
+    });
+  }
 
   window.onRover2wdTelemetry = (t) => {
     if (!t) return;

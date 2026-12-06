@@ -44,6 +44,7 @@ from rover2wd_bridge.protocol_codec import (
     AUX_SENS_US_REAR,
     CMD_FLAG_360_SCAN_SPIN,
     CMD_FLAG_ESTOP,
+    CMD_FLAG_EXPLICIT_MODE,
     CMD_FLAG_ZERO_ODOM,
     MODE_AUTO_MAP,
     MODE_BENCH_TEST,
@@ -1113,7 +1114,9 @@ class StandaloneUdpRuntime:
                 and latest_pkt.mode != self._last_rover_mode
             )
             s3_estop_changed = rover_estop_now != self._last_rover_estop
-            if (now - self._explicit_mode_ts) > 0.45:
+            explicit_settled = (self._last_rover_mode == self._desired_mode) and ((now - self._explicit_mode_ts) > 0.25)
+            allow_rover_sync = (self._pending_mode_burst == 0) and (explicit_settled or ((now - self._explicit_mode_ts) > 1.20))
+            if allow_rover_sync:
                 if s3_estop_changed or s3_mode_changed:
                     self._desired_mode = latest_pkt.mode
                     self._estop_latched = rover_estop_now
@@ -1213,6 +1216,8 @@ class StandaloneUdpRuntime:
             if self._estop_latched or self._desired_mode == MODE_ESTOP:
                 mode = MODE_ESTOP
                 flags |= CMD_FLAG_ESTOP
+                if self._pending_mode_burst > 0:
+                    flags |= CMD_FLAG_EXPLICIT_MODE
                 if self._pending_mode_burst > 0 or driving_active or self._trailing_stop_packets > 0:
                     should_send = True
                     if self._pending_mode_burst > 0:
@@ -1222,6 +1227,7 @@ class StandaloneUdpRuntime:
             else:
                 mode = self._desired_mode
                 if self._pending_mode_burst > 0:
+                    flags |= CMD_FLAG_EXPLICIT_MODE
                     should_send = True
                     self._pending_mode_burst -= 1
                 if self._pending_spin_pulse > 0:
@@ -1524,6 +1530,7 @@ class StandaloneUdpRuntime:
                 if not self._estop_latched:
                     if self._desired_mode not in (MODE_MANUAL, MODE_ROS2_NAV, MODE_BENCH_TEST):
                         self._desired_mode = MODE_MANUAL
+                        self._pending_mode_burst = 2
                     self._explicit_mode_ts = time.monotonic()
                     self.goal_ctrl.cancel()
                     self._manual_vel = (lin, ang)
@@ -1543,6 +1550,8 @@ class StandaloneUdpRuntime:
             is_zero = (thr_pm == 0 and str_pm == 0)
             with self._cmd_lock:
                 if not self._estop_latched:
+                    if self._desired_mode != MODE_SEMI_AUTO_ASSIST:
+                        self._pending_mode_burst = 2
                     self._desired_mode = MODE_SEMI_AUTO_ASSIST
                     self._explicit_mode_ts = time.monotonic()
                     self.goal_ctrl.cancel()
@@ -1569,6 +1578,8 @@ class StandaloneUdpRuntime:
                 if self._estop_latched:
                     return False, "Clear E-STOP before sending navigation goal"
                 self._explicit_mode_ts = time.monotonic()
+                if self._desired_mode != MODE_ROS2_NAV:
+                    self._pending_mode_burst = 2
                 self._desired_mode = MODE_ROS2_NAV
                 self.goal_ctrl.start(gx, gy, gyaw)
             with self.state.lock:
@@ -1581,6 +1592,8 @@ class StandaloneUdpRuntime:
                 if self._estop_latched:
                     return False, "Clear E-STOP before returning home"
                 self._explicit_mode_ts = time.monotonic()
+                if self._desired_mode != MODE_ROS2_NAV:
+                    self._pending_mode_burst = 2
                 self._desired_mode = MODE_ROS2_NAV
                 self.goal_ctrl.start(0.0, 0.0, 0.0)
             with self.state.lock:

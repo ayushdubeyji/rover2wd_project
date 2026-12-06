@@ -617,6 +617,11 @@ void startNetworkServicesOnce() {
 }
 #endif
 
+void clampWifiTxPowerLow() {
+  WiFi.setTxPower(WIFI_POWER_11dBm);
+  esp_wifi_set_max_tx_power(44);  // 44 * 0.25 dBm = 11.0 dBm hard ceiling
+}
+
 void parkEspNowOnCh(uint8_t ch) {
   if (ch < 1u || ch > 13u) ch = 1u;
   WiFi.setAutoReconnect(false);
@@ -627,7 +632,7 @@ void parkEspNowOnCh(uint8_t ch) {
   esp_wifi_set_promiscuous(true);
   esp_wifi_set_channel(ch, WIFI_SECOND_CHAN_NONE);
   esp_wifi_set_promiscuous(false);
-  WiFi.setTxPower(WIFI_POWER_11dBm);
+  clampWifiTxPowerLow();
   g_last_udp_rx_ms = 0;
   g_has_pc_ip = false;
   g_force_immediate_s3_reply = true;
@@ -644,7 +649,7 @@ void core0TaskEntry(void*) {
   }
   WiFi.persistent(false);
   WiFi.mode(WIFI_STA);
-  WiFi.setTxPower(WIFI_POWER_11dBm);
+  clampWifiTxPowerLow();
   WiFi.setAutoReconnect(false);
   WiFi.setSleep(false);
   esp_wifi_set_ps(WIFI_PS_NONE);
@@ -730,19 +735,20 @@ void core0TaskEntry(void*) {
     fin.wifi_connected = wifi_connected;
     fin.ota_active = g_ota_in_progress;
     fin.tof_uploading = TofManager::isUploading();
-    fin.motors_safe = (abs(static_cast<int>(m.pwm_left_permille)) <= 450) &&
-                      (abs(static_cast<int>(m.pwm_right_permille)) <= 450);
+    fin.motors_safe = (abs(static_cast<int>(m.pwm_left_permille)) <= 340) &&
+                      (abs(static_cast<int>(m.pwm_right_permille)) <= 340);
     fin.last_s3_rx_ms = g_last_s3_rx_ms;
 
     const NetworkFailover::Action action = failover.step(fin);
     if (action == NetworkFailover::Action::START_WIFI) {
       WiFi.setAutoReconnect(false);
-      WiFi.setTxPower(WIFI_POWER_11dBm);
+      clampWifiTxPowerLow();
       WiFi.begin(ROVER_WIFI_SSID, ROVER_WIFI_PASSWORD);
+      clampWifiTxPowerLow();
       Serial.printf("[NET] S3 offline -> auto-connecting Wi-Fi '%s'...\n", ROVER_WIFI_SSID);
     } else if (action == NetworkFailover::Action::ON_WIFI_CONNECTED) {
       WiFi.setAutoReconnect(true);
-      WiFi.setTxPower(WIFI_POWER_11dBm);
+      clampWifiTxPowerLow();
       startNetworkServicesOnce();
       persistEspNowHomeCh(getActiveWifiChannel());
       const IPAddress ip = WiFi.localIP();
@@ -775,7 +781,7 @@ void core0TaskEntry(void*) {
     const bool wifi_allowed = (failover.phase == NetworkFailover::Phase::WIFI_ONLINE);
     if (wifi_allowed && wifi_connected && !prev_wifi_connected && action != NetworkFailover::Action::ON_WIFI_CONNECTED) {
       WiFi.setAutoReconnect(true);
-      WiFi.setTxPower(WIFI_POWER_11dBm);
+      clampWifiTxPowerLow();
       startNetworkServicesOnce();
       persistEspNowHomeCh(getActiveWifiChannel());
       const IPAddress ip = WiFi.localIP();
@@ -869,8 +875,10 @@ void core0TaskEntry(void*) {
                                (has_peer && (now_ms - last_s3_telem_ms) >= RoverConfig::ESPNOW_TELEM_INTERVAL_MS) ||
                                due_bcast;
         const uint32_t grid_interval = has_peer ? 80u : 400u;
-        const uint32_t espnow_slot_ms = TofManager::isUploading() ? 100u : 12u;
-        const bool rf_slot_free = imm || ((now_ms - last_espnow_any_tx_ms) >= espnow_slot_ms);
+        const bool uploading_tof = TofManager::isUploading();
+        const uint32_t espnow_slot_ms = uploading_tof ? 100u : 12u;
+        const bool slot_ready = (now_ms - last_espnow_any_tx_ms) >= espnow_slot_ms;
+        const bool rf_slot_free = (!uploading_tof && imm) || slot_ready;
 
         if (telem_due && rf_slot_free) {
           last_s3_telem_ms = now_ms;

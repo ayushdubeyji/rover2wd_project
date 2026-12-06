@@ -1342,12 +1342,65 @@ body[data-fleet-view="2wd"] .canvas-shell {
   overflow: visible;
 }
 
-.twin-2wd-box {
+.unified-map-bar {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 0.5rem;
+  padding: 0.55rem 0.75rem;
+  border-bottom: 1px solid #1e293b;
+  background: rgba(15, 23, 42, 0.92);
+}
+
+.map-bar-group {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.35rem;
+}
+
+.map-bar-label {
+  font-size: 0.65rem;
+  font-weight: 800;
+  letter-spacing: 0.08em;
+  color: #64748b;
+  margin-inline-end: 0.2rem;
+}
+
+.twin-2wd-box,
+.map-2d-box {
   display: flex;
   flex-direction: column;
   gap: 8px;
   min-inline-size: 0;
   max-inline-size: 100%;
+}
+
+.viewport-bar {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 0.45rem;
+}
+
+.vp-seg-group {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 3px;
+  padding: 2px;
+  border-radius: 8px;
+  background: rgba(15, 23, 42, 0.85);
+  border: 1px solid #1e293b;
+}
+
+.zoom-readout {
+  padding: 0 6px;
+  font-size: 0.72rem;
+  min-inline-size: 2.6rem;
+  text-align: center;
 }
 
 #twin2wdCanvas {

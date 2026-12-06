@@ -1080,6 +1080,58 @@ void testSpinningInPlaceCasterJamAndArbitrationUnlock() {
   printf("PASS testSpinningInPlaceCasterJamAndArbitrationUnlock\n");
 }
 
+void testBidirectionalAlternatingModeSwitchAndFailoverAbort() {
+  RoverArbitration::ArbiterState arb;
+  const uint8_t mac[6] = {0x44, 0x1B, 0xF6, 0x85, 0xE0, 0x18};
+  arb.init(false, mac);
+
+  // S3 sets SCURVE first; PC's VERY FIRST command with CMD_FLAG_EXPLICIT_MODE must win!
+  S3ToRoverCmd s3{};
+  s3.magic = ROVER2WD_ESPNOW_MAGIC;
+  s3.pkt_type = PKT_ESPNOW_S3_CMD;
+  s3.mode = MODE_HIGH_SPEED_SCURVE;
+  s3.reserved = S3_RESV_MODE_EXPLICIT;
+  arb.applyS3Cmd(s3, mac, 100);
+  assert(arb.cmd.requested_mode == MODE_HIGH_SPEED_SCURVE);
+
+  PcToRoverCmd pc{};
+  pc.sof0 = ROVER2WD_SOF0;
+  pc.sof1 = ROVER2WD_SOF1;
+  pc.pkt_type = PKT_PC_TO_ROVER_CMD;
+  pc.version = ROVER2WD_PROTO_VERSION;
+  pc.mode = MODE_AUTO_MAP;
+  pc.cmd_flags = CMD_FLAG_EXPLICIT_MODE;
+  arb.applyPcCmd(pc, 140);
+  assert(arb.cmd.requested_mode == MODE_AUTO_MAP);
+
+  // S3 explicitly selects SCURVE (same mode S3 had previously!) -> must STILL succeed!
+  s3.mode = MODE_HIGH_SPEED_SCURVE;
+  s3.reserved = S3_RESV_MODE_EXPLICIT;
+  arb.applyS3Cmd(s3, mac, 180);
+  assert(arb.cmd.requested_mode == MODE_HIGH_SPEED_SCURVE);
+
+  // PC explicitly re-selects AUTO_MAP (same mode PC had previously!) -> must STILL succeed!
+  pc.mode = MODE_AUTO_MAP;
+  pc.cmd_flags = CMD_FLAG_EXPLICIT_MODE;
+  arb.applyPcCmd(pc, 220);
+  assert(arb.cmd.requested_mode == MODE_AUTO_MAP);
+
+  // Motor ramp under Wi-Fi handshake must immediately park back to ESP-NOW to prevent RF+motor brownout
+  NetworkFailover::State nf;
+  nf.reset();
+  NetworkFailover::Input nfin{};
+  nfin.wifi_configured = true;
+  nfin.motors_safe = true;
+  nfin.now_ms = 5000u;
+  assert(nf.step(nfin) == NetworkFailover::Action::START_WIFI);
+  nfin.motors_safe = false;
+  nfin.now_ms = 5200u;
+  assert(nf.step(nfin) == NetworkFailover::Action::PARK_ESPNOW_CH1);
+  assert(nf.phase == NetworkFailover::Phase::ESP_NOW_PRIMARY);
+
+  printf("PASS testBidirectionalAlternatingModeSwitchAndFailoverAbort\n");
+}
+
 }  // namespace
 
 int main() {
@@ -1100,6 +1152,7 @@ int main() {
   testBioNavHighSpeedScurve();
   testS3OfflineWifiFailoverStateMachine();
   testSpinningInPlaceCasterJamAndArbitrationUnlock();
+  testBidirectionalAlternatingModeSwitchAndFailoverAbort();
   printf("ALL_ROVER_FW_UNIT_TESTS_PASSED\n");
   return 0;
 }

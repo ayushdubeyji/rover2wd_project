@@ -192,6 +192,7 @@ struct ArbiterState {
                               (abs(static_cast<int>(in.throttle_permille)) > 25) ||
                               (abs(static_cast<int>(in.steer_permille)) > 25);
     const bool mode_edge = seen_pc_cmd && (in.mode != prev_pc_mode);
+    const bool pc_explicit_mode = (in.cmd_flags & CMD_FLAG_EXPLICIT_MODE) != 0;
 
     if (is_estop) {
       if (pc_estop_edge) {
@@ -207,7 +208,7 @@ struct ArbiterState {
         }
       }
       if (!cmd.estop_latched) {
-        if (mode_edge || (!seen_pc_cmd && (mode_owner == OWNER_NONE || pc_has_drive))) {
+        if (mode_edge || pc_explicit_mode || (!seen_pc_cmd && (mode_owner == OWNER_NONE || pc_has_drive))) {
           cmd.requested_mode = in.mode;
           mode_owner = OWNER_PC;
         }
@@ -333,6 +334,7 @@ struct ArbiterState {
                               ((in.flags & S3_FLAG_AIR_GESTURE) != 0) ||
                               ((in.flags & S3_FLAG_RETURN_HOME) != 0);
     const bool mode_edge = seen_s3_cmd && (in.mode != prev_s3_mode);
+    const bool s3_explicit_mode = (in.reserved & S3_RESV_MODE_EXPLICIT) != 0;
 
     if (is_estop) {
       if (s3_estop_edge) {
@@ -348,7 +350,7 @@ struct ArbiterState {
         }
       }
       if (!cmd.estop_latched) {
-        if (mode_edge || s3_clear_edge || (s3_has_stick && mode_owner == OWNER_PC) ||
+        if (mode_edge || s3_explicit_mode || s3_clear_edge || (s3_has_stick && mode_owner == OWNER_PC) ||
             (!seen_s3_cmd && (mode_owner == OWNER_NONE || s3_has_stick))) {
           cmd.requested_mode = in.mode;
           mode_owner = OWNER_S3;
