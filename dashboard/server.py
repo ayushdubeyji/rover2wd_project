@@ -264,7 +264,7 @@ class SharedDashboardState:
         self.nav_goal: dict[str, Any] | None = None
         self.recovery_state: str = "IDLE"
         self.tuning = PcToRoverTuning()
-        self.tof_yaw_deg = 0.0 if runtime_mode == "sim" else 180.0
+        self.tof_yaw_deg = 0.0
         self.map_source = "fallback"
 
         self.slam_grid: dict[str, Any] | None = None
@@ -495,7 +495,7 @@ class StandaloneUdpRuntime:
 
         self.ekf = PoseEkfSE2()
         self.scan_matcher = CorrelativeScanMatcher2D()
-        self.tof_yaw_deg = 0.0 if enable_sim else 180.0
+        self.tof_yaw_deg = 0.0
         self.scanner_3d = Tof3DScanner(tof_yaw_deg=self.tof_yaw_deg)
         self.frontier_explorer = FrontierExplorer2D()
         self.kf_slam = KeyframeSubmapSLAM(
@@ -1739,7 +1739,7 @@ class StandaloneUdpRuntime:
                 self._prev_rover_spin_active = False
                 self._latest_proj = None
                 self.ekf.reset(0.0, 0.0, 0.0)
-                self.tof_yaw_deg = 0.0 if self.enable_sim else 180.0
+                self.tof_yaw_deg = 0.0
                 self.projector.set_yaw_deg(self.tof_yaw_deg)
                 self.scanner_3d.tof_yaw_deg = self.tof_yaw_deg
                 self.mapper.reset()

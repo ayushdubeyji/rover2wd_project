@@ -41,7 +41,6 @@
   const grid = new THREE.GridHelper(6.0, 60, 0xff7a1a, 0x1e293b);
   grid.material.transparent = true;
   grid.material.opacity = 0.55;
-  scene.add(grid);
 
   const roverRoot = new THREE.Group();
   scene.add(roverRoot);
@@ -67,13 +66,14 @@
   const frontUsArc = makeUsArc(-0.09, -Math.PI / 2);
   const rearUsArc = makeUsArc(0.09, Math.PI / 2);
 
-  // 64-ray VL53L5CX ToF visualizer mounted inside tofYawGroup (supports 180 deg mount flip)
+  // 64-ray VL53L5CX ToF visualizer mounted on physical mast (supports 180 deg mount flip)
   const tofYawGroup = new THREE.Group();
-  tofYawGroup.rotation.y = Math.PI;
+  tofYawGroup.position.set(0, 0.155, 0.028);
+  tofYawGroup.rotation.y = 0;
   roverRoot.add(tofYawGroup);
 
   const tofGroup = new THREE.Group();
-  tofGroup.position.set(0, 0.155, -0.045);
+  tofGroup.position.set(0, 0, -0.012);
   tofYawGroup.add(tofGroup);
 
   const rayPositions = new Float32Array(64 * 2 * 3);
@@ -101,6 +101,7 @@
   // Fixed world-space 3D scanner layers: extruded architectural walls + TSDF surface mesh
   const world3dGroup = new THREE.Group();
   scene.add(world3dGroup);
+  world3dGroup.add(grid);
 
   const walls3dGroup = new THREE.Group();
   world3dGroup.add(walls3dGroup);
@@ -351,10 +352,10 @@
   bindToggleBtn("btnTwinSurfel", () => showTsdfSurface, (v) => { showTsdfSurface = v; tsdfMeshGroup.visible = v; });
   bindToggleBtn("btnTwinDepthMesh", () => showDepthMesh, (v) => { showDepthMesh = v; depthMesh.visible = v; });
 
-  let tofYawDeg = 180;
+  let tofYawDeg = 0;
   const tofFlipBtn = document.getElementById("btnTwinTofFlip");
   function syncTofYaw(deg) {
-    tofYawDeg = Number.isFinite(Number(deg)) ? Number(deg) : 180;
+    tofYawDeg = Number.isFinite(Number(deg)) ? Number(deg) : 0;
     const flipped = Math.abs(((tofYawDeg + 180) % 360) - 180) > 90;
     tofYawGroup.rotation.y = flipped ? Math.PI : 0;
     if (tofFlipBtn) tofFlipBtn.classList.toggle("active", flipped);
@@ -498,7 +499,7 @@
         if (controls) controls.target.set(roverRoot.position.x, 0.08, roverRoot.position.z);
       } else if (camPreset === "top") {
         camera.position.set(roverRoot.position.x, 1.85, roverRoot.position.z + 0.02);
-        if (controls) controls.target.copy(roverRoot.position);
+        if (controls) controls.target.set(roverRoot.position.x, 0.08, roverRoot.position.z);
       } else if (camPreset === "fpv") {
         camera.position.set(roverRoot.position.x, 0.28, roverRoot.position.z + 0.36);
       }
@@ -570,7 +571,11 @@
     world3dGroup.position.lerp(desiredWorldOffset, 0.22);
     if (controls) {
       if (camPreset === "follow" || camPreset === "top") {
+        const prevTx = controls.target.x;
+        const prevTz = controls.target.z;
         controls.target.lerp(new THREE.Vector3(roverRoot.position.x, 0.08, roverRoot.position.z), 0.2);
+        camera.position.x += controls.target.x - prevTx;
+        camera.position.z += controls.target.z - prevTz;
       } else if (camPreset === "fpv") {
         const back = new THREE.Vector3(0, 0.22, 0.42).applyQuaternion(roverRoot.quaternion);
         const ahead = new THREE.Vector3(0, 0.08, -0.55).applyQuaternion(roverRoot.quaternion);
