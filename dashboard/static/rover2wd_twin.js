@@ -66,9 +66,9 @@
   const frontUsArc = makeUsArc(-0.09, -Math.PI / 2);
   const rearUsArc = makeUsArc(0.09, Math.PI / 2);
 
-  // 64-ray VL53L5CX ToF visualizer mounted on physical mast (supports 180 deg mount flip)
+  // 64-ray VL53L5CX ToF visualizer mounted on physical front mast (supports 180 deg mount flip)
   const tofYawGroup = new THREE.Group();
-  tofYawGroup.position.set(0, 0.155, 0.028);
+  tofYawGroup.position.set(0, 0.155, -0.032);
   tofYawGroup.rotation.y = 0;
   roverRoot.add(tofYawGroup);
 
@@ -455,6 +455,7 @@
       "/static/rover2wd_model.glb",
       (gltf) => {
         const model = gltf.scene;
+        model.rotation.y = Math.PI;
         model.updateMatrixWorld(true);
         const box = new THREE.Box3().setFromObject(model);
         const c = box.getCenter(new THREE.Vector3());
