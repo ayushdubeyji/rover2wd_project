@@ -7,6 +7,7 @@
 #include <math.h>
 #include <string.h>
 
+#include "animal_behavior.h"
 #include "auto_escape.h"
 #include "bio_nav.h"
 #include "imu_ahrs.h"
@@ -139,6 +140,9 @@ void updateStatusLed(uint8_t mode, bool imu_calibrating, uint32_t now_ms) {
   } else if (mode == MODE_BENCH_TEST) {
     const uint32_t phase = now_ms % 1000u;
     led_on = (phase < 90u) || (phase >= 180u && phase < 270u);
+  } else if (mode == MODE_ANIMAL) {
+    const uint32_t phase = now_ms % 1200u;
+    led_on = (phase < 110u) || (phase >= 210u && phase < 320u);
   } else if (mode == MODE_HIGH_SPEED_SCURVE || mode == MODE_SEMI_AUTO_ASSIST ||
              mode == MODE_ROS2_NAV || mode == MODE_AUTO_MAP) {
     led_on = true;
@@ -284,9 +288,12 @@ void core1TaskEntry(void*) {
   AutoEscape::State auto_escape;
   AutoEscape::CasterStuckMonitor caster_mon;
   BioNav::State bio_nav;
+  AnimalBehavior::State animal_nav;
+  AnimalBehavior::Output animal_out;
   auto_escape.reset();
   caster_mon.reset();
   bio_nav.reset();
+  animal_nav.reset();
   g_local_map.reset(0.0f, 0.0f);
   uint32_t last_mapped_tof_frame = 0;
   uint32_t last_map_update_ms = 0;
@@ -400,6 +407,7 @@ void core1TaskEntry(void*) {
       auto_escape.reset();
       caster_mon.reset();
       bio_nav.reset();
+      animal_nav.reset(now_ms);
       amap_stage = 0;
       amap_stage_ms = now_ms;
       amap_anchor_x = odom_x_m;
@@ -457,6 +465,7 @@ void core1TaskEntry(void*) {
       auto_escape.reset();
       caster_mon.reset();
       bio_nav.reset();
+      animal_nav.reset(now_ms);
     }
 
     int32_t left_ticks = 0;
@@ -517,6 +526,7 @@ void core1TaskEntry(void*) {
          active_mode == MODE_SEMI_AUTO_ASSIST ||
          active_mode == MODE_ROS2_NAV ||
          active_mode == MODE_AUTO_MAP ||
+         active_mode == MODE_ANIMAL ||
          active_mode == MODE_MANUAL)) {
       caster_stuck_now = caster_mon.update(
           now_ms,
@@ -597,6 +607,7 @@ void core1TaskEntry(void*) {
       auto_escape.reset();
       caster_mon.reset();
       bio_nav.reset();
+      animal_nav.reset(now_ms);
     }
 
     int16_t target_left = 0;
@@ -1028,6 +1039,53 @@ void core1TaskEntry(void*) {
           break;
         }
 
+        case MODE_ANIMAL: {
+          use_auto_pwm_cap = true;
+          hpid.disarm(now_ms);
+          if (auto_escape.step(buildEscapeInput(), target_left, target_right, active_brake)) {
+            bio_nav.reset();
+            animal_nav.reset(now_ms);
+          } else {
+            float imu_roll_deg = 0.0f;
+            if (imu.imu_ok && !imu.calibrating) {
+              const float sinr_cosp = 2.0f * (imu.quat_w * imu.quat_x + imu.quat_y * imu.quat_z);
+              const float cosr_cosp = 1.0f - 2.0f * (imu.quat_x * imu.quat_x + imu.quat_y * imu.quat_y);
+              imu_roll_deg = atan2f(sinr_cosp, cosr_cosp) * 57.2957795f;
+            }
+            AnimalBehavior::Input ain{};
+            ain.now_ms = now_ms;
+            ain.dt_sec = dt_sec;
+            ain.tof_ok = tof_snap.tof_ok && ((now_ms - tof_snap.last_frame_ms) <= 800u);
+            for (int c = 0; c < 8; ++c) ain.col_min_mm[c] = nav_tof.col_min_mm[c];
+            ain.min_front_mm = nav_tof.min_front_mm;
+            ain.left_clear_mm = nav_tof.left_clear_mm;
+            ain.right_clear_mm = nav_tof.right_clear_mm;
+            ain.front_us_blocked = front_us_blocked;
+            ain.rear_ok = rear_snap.rear_ok && !rear_snap.rear_floor_clutter;
+            ain.rear_mm = rear_snap.rear_mm;
+            ain.rear_blocked = rear_blocked;
+            ain.imu_ok = imu.imu_ok && !imu.calibrating;
+            ain.ax = imu.accel_x_mps2;
+            ain.ay = imu.accel_y_mps2;
+            ain.az = imu.accel_z_mps2;
+            ain.roll_deg = imu_roll_deg;
+            ain.pitch_deg = imu_pitch_deg;
+            ain.yaw_rad = odom_yaw_rad;
+            ain.gz_radps = imu.gyro_z_radps;
+            ain.odom_x_m = odom_x_m;
+            ain.odom_y_m = odom_y_m;
+            ain.stop_mm = tuning.emergency_stop_mm;
+            ain.max_cap_pm = fminf(480.0f, auto_cap);
+            ain.scurve_kp = tuning.scurve_kp;
+            ain.map = &g_local_map;
+            animal_out = animal_nav.step(ain, bio_nav);
+            target_left = animal_out.left_pm;
+            target_right = animal_out.right_pm;
+            active_brake = animal_out.active_brake;
+          }
+          break;
+        }
+
         case MODE_BENCH_TEST: {
           auto_escape.reset();
           const uint32_t phase_ms = (now_ms - bench_cycle_origin_ms) % 8000u;
@@ -1158,6 +1216,12 @@ void core1TaskEntry(void*) {
                         TableMode::baselineZones(),
                         TableMode::lastBadZones(),
                         TableMode::edgeCount());
+        } else if (active_mode == MODE_ANIMAL) {
+          Serial.printf("[ANIMAL] mood=%s cur=%.2f caut=%.2f ene=%.2f\n",
+                        AnimalBehavior::moodName(animal_out.mood),
+                        animal_out.curiosity,
+                        animal_out.caution,
+                        animal_out.energy);
         }
       }
     }

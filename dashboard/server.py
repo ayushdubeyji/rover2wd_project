@@ -46,6 +46,7 @@ from rover2wd_bridge.protocol_codec import (
     CMD_FLAG_ESTOP,
     CMD_FLAG_EXPLICIT_MODE,
     CMD_FLAG_ZERO_ODOM,
+    MODE_ANIMAL,
     MODE_AUTO_MAP,
     MODE_BENCH_TEST,
     MODE_ESTOP,
@@ -123,6 +124,7 @@ MODE_NAMES: dict[int, str] = {
     MODE_BENCH_TEST: "BENCH_TEST",
     MODE_TABLE: "TABLE",
     MODE_AUTO_MAP: "AUTO_MAP",
+    MODE_ANIMAL: "ANIMAL",
     MODE_ESTOP: "ESTOP",
 }
 
@@ -139,6 +141,9 @@ MODE_NAME_TO_ID: dict[str, int] = {
     "TABLE": MODE_TABLE,
     "AUTO_MAP": MODE_AUTO_MAP,
     "MAP": MODE_AUTO_MAP,
+    "ANIMAL": MODE_ANIMAL,
+    "PET": MODE_ANIMAL,
+    "CREATURE": MODE_ANIMAL,
     "ESTOP": MODE_ESTOP,
 }
 

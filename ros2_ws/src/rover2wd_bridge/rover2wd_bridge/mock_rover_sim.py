@@ -17,6 +17,7 @@ from .protocol_codec import (
     CMD_FLAG_ESTOP,
     CMD_FLAG_USE_MAG,
     CMD_FLAG_ZERO_ODOM,
+    MODE_ANIMAL,
     MODE_BENCH_TEST,
     MODE_ESTOP,
     MODE_HIGH_SPEED_SCURVE,
@@ -509,6 +510,21 @@ class MockRoverSim:
         right_clear = proj.right_clear_mm
         estop_mm = max(140, int(self.tuning.emergency_stop_mm))
         rear_blocked = (self.aux_sensor_mask & AUX_SENS_US_REAR) != 0 and (self.rear_mm < estop_mm)
+
+        if self.mode == MODE_ANIMAL:
+            phase_ms = int((self._sim_t_s * 1000.0) % 7000.0)
+            if min_front < 350:
+                turn_sign = 1.0 if left_clear >= right_clear else -1.0
+                return (0.0 if rear_blocked else -0.18, 1.45 * turn_sign)
+            if 5200 <= phase_ms < 6000:
+                return (0.0, 1.15)
+            if 6000 <= phase_ms < 6800:
+                return (0.0, -1.15)
+            sector_diff = (left_clear - right_clear) / 1400.0
+            weave = 0.25 * math.sin(self._sim_t_s * 2.8)
+            v_cmd = min(0.28, 0.24 * pwm_scale)
+            w_cmd = max(-1.6, min(1.6, self.tuning.scurve_kp * sector_diff * 1.4 + weave))
+            return (v_cmd, w_cmd)
 
         if self.mode == MODE_HIGH_SPEED_SCURVE:
             if self._escape_reverse_rem_s > 0.0:

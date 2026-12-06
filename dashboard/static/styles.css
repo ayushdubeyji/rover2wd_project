@@ -211,6 +211,13 @@ body {
   box-shadow: 0 1px 2px rgba(3, 105, 161, 0.25);
 }
 
+.mode-btn-animal.active {
+  background: linear-gradient(135deg, #059669, #d97706);
+  color: #ffffff;
+  border-color: #f59e0b;
+  box-shadow: 0 0 10px rgba(245, 158, 11, 0.38);
+}
+
 .safety-group {
   display: flex;
   align-items: center;

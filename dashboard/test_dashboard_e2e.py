@@ -960,6 +960,40 @@ class TestDashboardEndToEnd(unittest.TestCase):
         ):
             self.assertIn(token, html)
 
+    def test_13_animal_mode_end_to_end(self) -> None:
+        sys.path.insert(0, str(DASHBOARD_DIR))
+        from fastapi.testclient import TestClient
+        import server
+        from rover2wd_bridge.protocol_codec import MODE_ANIMAL
+
+        app = server.create_dashboard_app(enable_sim=True, standalone=True, http_port=0, vio_ws_url=None)
+        with TestClient(app) as client:
+            with client.websocket_connect("/ws") as ws:
+                _ = ws.receive_json()
+                _ = ws.receive_json()
+                ws.send_json({"cmd": "set_mode", "mode": MODE_ANIMAL})
+
+                animal_telem = None
+                moving_seen = False
+                deadline = time.monotonic() + 4.0
+                while time.monotonic() < deadline:
+                    msg = ws.receive_json()
+                    if msg.get("type") == "telemetry" and msg.get("mode") == MODE_ANIMAL:
+                        animal_telem = msg
+                        vel = msg.get("velocity", {})
+                        if abs(float(vel.get("linear_mps", 0.0))) > 0.01 or abs(float(vel.get("angular_radps", 0.0))) > 0.02:
+                            moving_seen = True
+                            break
+
+                self.assertIsNotNone(animal_telem)
+                assert animal_telem is not None
+                self.assertEqual(animal_telem["mode"], MODE_ANIMAL)
+                self.assertEqual(animal_telem["mode_name"], "ANIMAL")
+                self.assertTrue(moving_seen)
+
+        html = (DASHBOARD_DIR / "static" / "index.html").read_text(encoding="utf-8")
+        self.assertIn('data-mode="7"', html)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

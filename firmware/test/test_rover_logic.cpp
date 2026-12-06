@@ -4,6 +4,7 @@
 #include <stdio.h>
 #include <string.h>
 
+#include "animal_behavior.h"
 #include "auto_escape.h"
 #include "bio_nav.h"
 #include "imu_yaw_math.h"
@@ -1132,6 +1133,127 @@ void testBidirectionalAlternatingModeSwitchAndFailoverAbort() {
   printf("PASS testBidirectionalAlternatingModeSwitchAndFailoverAbort\n");
 }
 
+void testAnimalisticBehaviorReflexesAndSafety() {
+  BioNav::State bio;
+  AnimalBehavior::State st;
+
+  auto baseIn = [&](uint32_t t_ms) {
+    AnimalBehavior::Input in{};
+    in.now_ms = t_ms;
+    in.dt_sec = 0.02f;
+    in.tof_ok = true;
+    for (int c = 0; c < 8; ++c) in.col_min_mm[c] = 1400u;
+    in.min_front_mm = 1400u;
+    in.left_clear_mm = 1200u;
+    in.right_clear_mm = 1200u;
+    in.imu_ok = true;
+    in.max_cap_pm = 480.0f;
+    return in;
+  };
+
+  // 1) Curious motion tracking steers left toward target and happy-wiggles when close
+  st.reset(100u);
+  bio.reset();
+  st.step(baseIn(100u), bio);
+  auto in1 = baseIn(120u);
+  in1.col_min_mm[0] = 750u;
+  in1.col_min_mm[1] = 750u;
+  in1.min_front_mm = 750u;
+  st.step(in1, bio);
+  auto in2 = baseIn(140u);
+  in2.col_min_mm[0] = 750u;
+  in2.col_min_mm[1] = 750u;
+  in2.min_front_mm = 750u;
+  auto out = st.step(in2, bio);
+  assert(out.mood == AnimalBehavior::Mood::CURIOUS_APPROACH);
+  assert(out.right_pm > out.left_pm);
+
+  auto in3 = in2;
+  in3.dt_sec = 0.05f;
+  in3.col_min_mm[0] = 540u;
+  in3.col_min_mm[1] = 540u;
+  for (uint32_t step = 0; step < 6u; ++step) {
+    in3.now_ms = 190u + step * 50u;
+    in3.min_front_mm = 540u;
+    out = st.step(in3, bio);
+  }
+  for (uint32_t d = 525u; d >= 345u; d -= 15u) {
+    in3.now_ms += 50u;
+    in3.col_min_mm[0] = static_cast<uint16_t>(d);
+    in3.col_min_mm[1] = static_cast<uint16_t>(d);
+    in3.min_front_mm = static_cast<uint16_t>(d);
+    out = st.step(in3, bio);
+    if (out.mood == AnimalBehavior::Mood::HAPPY_WIGGLE) break;
+  }
+  assert(out.mood == AnimalBehavior::Mood::HAPPY_WIGGLE);
+
+  auto w1 = in3;
+  w1.now_ms = in3.now_ms + 40u;
+  auto ow1 = st.step(w1, bio);
+  auto w2 = in3;
+  w2.now_ms = in3.now_ms + 440u;
+  auto ow2 = st.step(w2, bio);
+  assert(ow1.mood == AnimalBehavior::Mood::HAPPY_WIGGLE);
+  assert(ow2.mood == AnimalBehavior::Mood::HAPPY_WIGGLE);
+  assert((ow1.left_pm > 0 && ow2.left_pm < 0) || (ow1.left_pm < 0 && ow2.left_pm > 0));
+
+  // 2) Startle hop reverses safely & clamps to >=0 when rear is blocked
+  st.reset(1000u);
+  bio.reset();
+  auto s0 = baseIn(1000u);
+  s0.min_front_mm = 800u;
+  st.step(s0, bio);
+  auto s1 = baseIn(1020u);
+  s1.min_front_mm = 180u;
+  auto os1 = st.step(s1, bio);
+  assert(os1.mood == AnimalBehavior::Mood::STARTLE_HOP);
+  assert(os1.left_pm < 0 && os1.right_pm < 0);
+  auto s2 = s1;
+  s2.now_ms = 1040u;
+  s2.rear_blocked = true;
+  auto os2 = st.step(s2, bio);
+  assert(os2.left_pm >= 0 && os2.right_pm >= 0);
+
+  // 3) Rear ambush triggers spin to face rear approach
+  st.reset(2000u);
+  bio.reset();
+  st.step(baseIn(2000u), bio);
+  auto r1 = baseIn(2020u);
+  r1.rear_ok = true;
+  r1.rear_mm = 220u;
+  auto or1 = st.step(r1, bio);
+  assert(or1.mood == AnimalBehavior::Mood::REAR_FLINCH);
+  assert(or1.left_pm != 0 && or1.left_pm == -or1.right_pm);
+
+  // 4) Steep tilt triggers PICKED_UP_FREEZE and cuts motors
+  st.reset(3000u);
+  bio.reset();
+  for (uint32_t t = 3000u; t <= 3220u; t += 20u) {
+    auto p = baseIn(t);
+    p.roll_deg = 34.0f;
+    out = st.step(p, bio);
+  }
+  assert(out.mood == AnimalBehavior::Mood::PICKED_UP_FREEZE);
+  assert(out.left_pm == 0 && out.right_pm == 0);
+
+  // 5) Low energy rests and wakes immediately on hand motion
+  st.reset(4000u);
+  bio.reset();
+  st.step(baseIn(4000u), bio);
+  st.energy = 0.10f;
+  auto n1 = baseIn(4020u);
+  auto on1 = st.step(n1, bio);
+  assert(on1.mood == AnimalBehavior::Mood::REST_NAP);
+  assert(on1.left_pm == 0 && on1.right_pm == 0);
+  auto n2 = baseIn(4040u);
+  n2.col_min_mm[3] = 800u;
+  n2.min_front_mm = 800u;
+  auto on2 = st.step(n2, bio);
+  assert(on2.mood == AnimalBehavior::Mood::CURIOUS_APPROACH);
+
+  printf("PASS testAnimalisticBehaviorReflexesAndSafety\n");
+}
+
 }  // namespace
 
 int main() {
@@ -1153,6 +1275,7 @@ int main() {
   testS3OfflineWifiFailoverStateMachine();
   testSpinningInPlaceCasterJamAndArbitrationUnlock();
   testBidirectionalAlternatingModeSwitchAndFailoverAbort();
+  testAnimalisticBehaviorReflexesAndSafety();
   printf("ALL_ROVER_FW_UNIT_TESTS_PASSED\n");
   return 0;
 }

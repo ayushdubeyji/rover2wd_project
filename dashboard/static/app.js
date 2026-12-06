@@ -5,6 +5,7 @@
   const MODE_ROS2_NAV = 3;
   const MODE_TABLE = 5;
   const MODE_AUTO_MAP = 6;
+  const MODE_ANIMAL = 7;
   const MODE_ESTOP = 255;
 
   const state = {
