@@ -994,6 +994,41 @@ class TestDashboardEndToEnd(unittest.TestCase):
         html = (DASHBOARD_DIR / "static" / "index.html").read_text(encoding="utf-8")
         self.assertIn('data-mode="7"', html)
 
+    def test_14_multiclient_zero_drive_preserves_autonav(self) -> None:
+        sys.path.insert(0, str(DASHBOARD_DIR))
+        import server
+        from rover2wd_bridge.protocol_codec import MODE_ANIMAL, MODE_MANUAL, MODE_ROS2_NAV
+
+        st = server.SharedDashboardState(runtime_mode="udp_live", rover_ip="127.0.0.1")
+        rt = server.StandaloneUdpRuntime(st, rover_ip="127.0.0.1", enable_sim=False, enable_serial=False, auto_serial=False)
+        try:
+            ok, _ = rt.handle_command("nav_goal", {"x": 1.2, "y": 0.4})
+            self.assertTrue(ok)
+            self.assertEqual(rt._desired_mode, MODE_ROS2_NAV)
+            self.assertTrue(rt.goal_ctrl.active)
+
+            # Second client (e.g., mobile joystick cancel or browser blur) sends zero manual_drive:
+            # MUST NOT cancel Auto-Nav goal or switch mode to MANUAL.
+            ok, detail = rt.handle_command("manual_drive", {"throttle_permille": 0, "steer_permille": 0})
+            self.assertTrue(ok)
+            self.assertIn("Ignored", detail)
+            self.assertEqual(rt._desired_mode, MODE_ROS2_NAV)
+            self.assertTrue(rt.goal_ctrl.active)
+
+            # Same protection in Animal mode:
+            ok, _ = rt.handle_command("set_mode", {"mode": MODE_ANIMAL})
+            self.assertTrue(ok)
+            ok, _ = rt.handle_command("manual_drive", {"throttle_permille": 0, "steer_permille": 0})
+            self.assertTrue(ok)
+            self.assertEqual(rt._desired_mode, MODE_ANIMAL)
+
+            # Intentional non-zero manual drive MUST take over into MANUAL:
+            ok, _ = rt.handle_command("manual_drive", {"throttle_permille": 450, "steer_permille": 0})
+            self.assertTrue(ok)
+            self.assertEqual(rt._desired_mode, MODE_MANUAL)
+        finally:
+            rt.close()
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

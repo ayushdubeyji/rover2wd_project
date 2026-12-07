@@ -710,6 +710,16 @@
   function transmitActiveDrive() {
     const vec = computeDriveVector();
     const activeMode = state.telemetry ? state.telemetry.mode : MODE_MANUAL;
+    const isZero = Math.abs(vec.throttle) < 0.01 && Math.abs(vec.steer) < 0.01;
+    const inAutoMode =
+      activeMode === MODE_HIGH_SPEED_SCURVE ||
+      activeMode === MODE_ROS2_NAV ||
+      activeMode === MODE_AUTO_MAP ||
+      activeMode === MODE_TABLE ||
+      activeMode === MODE_ANIMAL;
+    if (isZero && inAutoMode) {
+      return;
+    }
     if (activeMode === MODE_SEMI_AUTO_ASSIST) {
       sendWs({
         cmd: "semi_auto_drive",

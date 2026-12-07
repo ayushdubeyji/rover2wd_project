@@ -1474,7 +1474,7 @@ class StandaloneUdpRuntime:
             mode_val = parse_mode_value(msg.get("mode", MODE_MANUAL))
             with self._cmd_lock:
                 self._explicit_mode_ts = time.monotonic()
-                self._pending_mode_burst = 2
+                self._pending_mode_burst = 4
                 if mode_val == MODE_ESTOP:
                     self._estop_latched = True
                     self._desired_mode = MODE_ESTOP
@@ -1531,9 +1531,15 @@ class StandaloneUdpRuntime:
         if cmd == "manual_drive":
             lin, ang, thr_pm, str_pm = _extract_drive_inputs(msg)
             is_zero = (abs(lin) < 1e-4 and abs(ang) < 1e-4 and thr_pm == 0 and str_pm == 0)
+            autonomous_modes = (MODE_HIGH_SPEED_SCURVE, MODE_ROS2_NAV, MODE_AUTO_MAP, MODE_TABLE, MODE_ANIMAL)
             with self._cmd_lock:
+                if is_zero and self._desired_mode in autonomous_modes:
+                    return True, "Ignored idle zero drive in autonomous mode"
                 if not self._estop_latched:
-                    if self._desired_mode not in (MODE_MANUAL, MODE_ROS2_NAV, MODE_BENCH_TEST):
+                    if not is_zero and self._desired_mode not in (MODE_MANUAL, MODE_BENCH_TEST):
+                        self._desired_mode = MODE_MANUAL
+                        self._pending_mode_burst = 3
+                    elif is_zero and self._desired_mode not in (MODE_MANUAL, MODE_ROS2_NAV, MODE_BENCH_TEST):
                         self._desired_mode = MODE_MANUAL
                         self._pending_mode_burst = 2
                     self._explicit_mode_ts = time.monotonic()
@@ -1554,9 +1560,11 @@ class StandaloneUdpRuntime:
             _, _, thr_pm, str_pm = _extract_drive_inputs(msg)
             is_zero = (thr_pm == 0 and str_pm == 0)
             with self._cmd_lock:
+                if is_zero and self._desired_mode != MODE_SEMI_AUTO_ASSIST:
+                    return True, "Ignored idle zero semi-auto drive"
                 if not self._estop_latched:
                     if self._desired_mode != MODE_SEMI_AUTO_ASSIST:
-                        self._pending_mode_burst = 2
+                        self._pending_mode_burst = 3
                     self._desired_mode = MODE_SEMI_AUTO_ASSIST
                     self._explicit_mode_ts = time.monotonic()
                     self.goal_ctrl.cancel()
@@ -2267,29 +2275,37 @@ def create_dashboard_app(
 
     async def ws_broadcast_loop() -> None:
         tick = 0
+
+        async def _push_client(ws: WebSocket, t_msg: str, m_msg: str | None, s_msg: str | None) -> WebSocket | None:
+            try:
+                await asyncio.wait_for(ws.send_text(t_msg), timeout=0.35)
+                if m_msg is not None:
+                    await asyncio.wait_for(ws.send_text(m_msg), timeout=0.45)
+                if s_msg is not None:
+                    await asyncio.wait_for(ws.send_text(s_msg), timeout=0.45)
+                return None
+            except Exception:
+                return ws
+
         while True:
             await asyncio.sleep(0.055)
             if not ws_clients:
                 continue
             telem_text = json.dumps(shared_state.snapshot_telemetry())
-            send_map = (tick % 8) == 0
-            send_scene_3d = isinstance(backend, StandaloneUdpRuntime) and ((tick % 3) == 0)
+            send_map = (tick % 10) == 0
+            send_scene_3d = isinstance(backend, StandaloneUdpRuntime) and ((tick % 4) == 0)
             map_text = json.dumps(shared_state.snapshot_map()) if send_map else None
             scene3d_text = json.dumps(backend.scanner_3d.snapshot_scene_3d()) if send_scene_3d else None
             tick += 1
 
-            stale: list[WebSocket] = []
-            for ws in list(ws_clients):
-                try:
-                    await ws.send_text(telem_text)
-                    if map_text is not None:
-                        await ws.send_text(map_text)
-                    if scene3d_text is not None:
-                        await ws.send_text(scene3d_text)
-                except Exception:
-                    stale.append(ws)
-            for dead in stale:
-                ws_clients.discard(dead)
+            clients = list(ws_clients)
+            results = await asyncio.gather(
+                *(_push_client(ws, telem_text, map_text, scene3d_text) for ws in clients),
+                return_exceptions=True,
+            )
+            for ws_obj, res in zip(clients, results):
+                if res is not None:
+                    ws_clients.discard(ws_obj)
 
     discovery = LanDiscoveryResponder(shared_state, http_port=http_port, discovery_port=discovery_port)
 

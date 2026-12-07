@@ -837,8 +837,7 @@ void core1TaskEntry(void*) {
           const bool pc_nav_active = (cmd.last_pc_drive_ms != 0) &&
                                      ((now_ms - cmd.last_pc_drive_ms) <= 650u) &&
                                      (fabsf(cmd.linear_vel_mps) > 0.005f || fabsf(cmd.angular_vel_radps) > 0.01f);
-          const bool s3_alive = (cmd.last_s3_cmd_ms != 0) && ((now_ms - cmd.last_s3_cmd_ms) <= 800u);
-          const bool pc_recent = (cmd.last_pc_cmd_ms != 0) && ((now_ms - cmd.last_pc_cmd_ms) <= 3000u);
+          const bool pc_goal_settling = (cmd.last_pc_drive_ms != 0) && ((now_ms - cmd.last_pc_drive_ms) <= 900u);
 
           if (pc_nav_active) {
             auto_escape.reset();
@@ -872,9 +871,9 @@ void core1TaskEntry(void*) {
 
             target_left = clampPermille(ff_left);
             target_right = clampPermille(ff_right);
-          } else if (s3_alive && !pc_recent) {
+          } else if (!pc_goal_settling) {
             use_auto_pwm_cap = true;
-            // Standalone onboard 8x8 ToF + 2D local map frontier explorer when driven from S3 battery without PC
+            // Onboard 8x8 ToF + 2D local map autonomous frontier explorer whenever no active PC waypoint velocity is streaming
             nav_w_err_i = 0.0f;
             const bool tof_alive = tof_snap.tof_ok && ((now_ms - tof_snap.last_frame_ms) <= 800u);
             if (!tof_alive) {
@@ -909,7 +908,7 @@ void core1TaskEntry(void*) {
           const bool pc_nav_active = (cmd.last_pc_drive_ms != 0) &&
                                      ((now_ms - cmd.last_pc_drive_ms) <= 650u) &&
                                      (fabsf(cmd.linear_vel_mps) > 0.005f || fabsf(cmd.angular_vel_radps) > 0.01f);
-          const bool pc_supervising = (cmd.last_pc_cmd_ms != 0) && ((now_ms - cmd.last_pc_cmd_ms) <= 1500u);
+          const bool pc_supervising = (cmd.last_pc_drive_ms != 0) && ((now_ms - cmd.last_pc_drive_ms) <= 1200u);
 
           if (pc_nav_active) {
             auto_escape.reset();
